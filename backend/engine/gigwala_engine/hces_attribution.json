@@ -1,0 +1,21 @@
+{
+  "source": "HCES 2023-24 household features (MoSPI), GigWala_HCES_Household_Features_2023_24.csv",
+  "method": "Per-capita attribution = 1 / household size. Monthly household consumption = 30-day items + (365-day items / 12). Weighted by the survey multiplier.",
+  "households": 261953,
+  "median_household_size": 4.0,
+  "mean_household_size": 4.219,
+  "median_monthly_household_consumption_inr": 7138.83,
+  "median_monthly_per_capita_consumption_inr": 1843.0,
+  "per_capita_attribution": {
+    "median": 0.25,
+    "weighted_median": 0.3277,
+    "mean": 0.321,
+    "p10": 0.1429,
+    "p90": 0.5
+  },
+  "bounds": {
+    "sole_earner_upper_bound": 1.0,
+    "per_capita_lower_bound": 0.3277,
+    "note": "The true per-worker share sits between these bounds and depends on how many household members earn. Layer B does not carry that, so the engine reports the band under both and defaults to the conservative (sole-earner) end."
+  }
+}

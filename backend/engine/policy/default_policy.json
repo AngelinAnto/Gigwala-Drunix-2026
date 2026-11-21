@@ -1,0 +1,23 @@
+{
+  "deduction_cap_pct_of_inflow": 0.15,
+  "dti_ceiling": 0.45,
+  "household_spend_attribution": 1.0,
+  "income_basis": "verified_only",
+  "max_tenure_extension_weeks": 26,
+  "max_unknown_transaction_share": 0.25,
+  "min_buffer_share_of_income": 0.2,
+  "min_income_verification_rate": 0.6,
+  "min_months_history": 2.0,
+  "per_capita_attribution": 0.3277,
+  "pillar_weights": {
+    "commitment_capacity": 0.3,
+    "earnings_capacity": 0.3,
+    "income_regularity": 0.25,
+    "stability_concentration": 0.15
+  },
+  "report_attribution_range": true,
+  "shortfall_capitalises": false,
+  "swap_rate": 0.5,
+  "version": "policy/v1.1.0",
+  "zero_income_weeks_extend_tenure": true
+}

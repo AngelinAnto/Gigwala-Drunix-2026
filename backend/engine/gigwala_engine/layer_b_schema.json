@@ -1,0 +1,447 @@
+{
+ "columns": [
+  "worker_id",
+  "observation_start",
+  "observation_end",
+  "currency",
+  "requested_loan_amount_inr",
+  "requested_tenure_days",
+  "verified_platform_income_30d_inr",
+  "verified_platform_income_90d_inr",
+  "worker_confirmed_platform_income_30d_inr",
+  "worker_confirmed_platform_income_90d_inr",
+  "probable_platform_income_30d_inr",
+  "probable_platform_income_90d_inr",
+  "verified_customer_payment_income_30d_inr",
+  "verified_customer_payment_income_90d_inr",
+  "worker_confirmed_customer_payment_income_30d_inr",
+  "worker_confirmed_customer_payment_income_90d_inr",
+  "probable_customer_payment_income_30d_inr",
+  "probable_customer_payment_income_90d_inr",
+  "verified_tips_30d_inr",
+  "verified_tips_90d_inr",
+  "worker_confirmed_tips_30d_inr",
+  "worker_confirmed_tips_90d_inr",
+  "probable_tips_30d_inr",
+  "probable_tips_90d_inr",
+  "other_verified_work_income_30d_inr",
+  "other_verified_work_income_90d_inr",
+  "other_worker_confirmed_work_income_30d_inr",
+  "other_worker_confirmed_work_income_90d_inr",
+  "probable_other_work_income_30d_inr",
+  "probable_other_work_income_90d_inr",
+  "non_income_credits_90d_inr",
+  "unclassified_work_credits_90d_inr",
+  "unclassified_other_credits_90d_inr",
+  "verified_work_expenses_30d_inr",
+  "worker_confirmed_work_expenses_30d_inr",
+  "probable_work_expenses_30d_inr",
+  "verified_household_spend_30d_inr",
+  "worker_confirmed_household_spend_30d_inr",
+  "probable_household_spend_30d_inr",
+  "observed_essential_household_spend_30d_inr",
+  "verified_debt_repayments_30d_inr",
+  "worker_confirmed_debt_repayments_30d_inr",
+  "active_income_days_30d",
+  "verified_platform_payout_count_30d",
+  "verified_work_credit_count_30d",
+  "active_weeks_90d",
+  "weekly_income_mean_90d_inr",
+  "weekly_income_std_90d_inr",
+  "weekly_income_cv_90d",
+  "max_income_gap_days_90d",
+  "top_platform_income_share_90d",
+  "estimated_net_work_cashflow_30d_inr",
+  "estimated_disposable_cashflow_mixed_evidence_30d_inr",
+  "transaction_count_90d",
+  "unknown_transaction_share_90d",
+  "income_verification_rate_90d",
+  "transaction_verification_rate_90d",
+  "bank_statement_coverage_days",
+  "platform_coverage_applicable",
+  "platform_statement_coverage_days",
+  "months_of_history",
+  "data_quality_flag",
+  "data_quality_reasons"
+ ],
+ "specs": {
+  "active_income_days_30d": {
+   "data_type": "integer",
+   "definition": "Distinct calendar dates in [obs_end-29d, obs_end] with >=1 independently VERIFIED work credit.",
+   "time_window": "30d",
+   "verification_treatment": "VERIFIED work credits only (30d window)."
+  },
+  "active_weeks_90d": {
+   "data_type": "integer",
+   "definition": "Count of buckets with >0 independently VERIFIED work income across 13 fixed buckets (12 complete 7-day buckets: day offsets 0-83 + 1 final 6-day partial bucket: day offsets 84-89). Limitation: bucket 13 covers 6 days rather than 7.",
+   "time_window": "90d",
+   "verification_treatment": "VERIFIED only."
+  },
+  "bank_statement_coverage_days": {
+   "data_type": "integer",
+   "definition": "Days covered by linked bank/UPI statement data (0-90).",
+   "time_window": "90d",
+   "verification_treatment": "Source coverage."
+  },
+  "currency": {
+   "data_type": "string",
+   "definition": "ISO currency code (INR).",
+   "time_window": "Metadata",
+   "verification_treatment": "Metadata"
+  },
+  "data_quality_flag": {
+   "data_type": "enum",
+   "definition": "Primary summary flag: COMPLETE, INSUFFICIENT_HISTORY, LOW_VERIFICATION, NEEDS_REVIEW, PARTIAL_COVERAGE.",
+   "time_window": "90d",
+   "verification_treatment": "Derived from #63."
+  },
+  "data_quality_reasons": {
+   "data_type": "string",
+   "definition": "Pipe-delimited sorted list of ALL triggered reason codes (or NONE). NO_IDENTIFIABLE_WORK_INCOME_CREDITS_OBSERVED means no identifiable work-income credits were observed in available records (never implies zero real-world income).",
+   "time_window": "90d",
+   "verification_treatment": "Multi-reason audit field."
+  },
+  "estimated_disposable_cashflow_mixed_evidence_30d_inr": {
+   "data_type": "decimal",
+   "definition": "#52 - #40 - #41 (net verified work cashflow minus mixed-evidence observed HH spend #40 and verified debt #41).",
+   "time_window": "30d",
+   "verification_treatment": "MIXED-EVIDENCE ESTIMATE: includes mixed-evidence #40; explicitly excludes worker_confirmed_debt_repayments_30d_inr (#42)."
+  },
+  "estimated_net_work_cashflow_30d_inr": {
+   "data_type": "decimal",
+   "definition": "(#7 + #13 + #19 + #25) - #34 (independently VERIFIED work income minus independently VERIFIED work expenses).",
+   "time_window": "30d",
+   "verification_treatment": "Independently VERIFIED work flows only."
+  },
+  "income_verification_rate_90d": {
+   "data_type": "decimal_0_1",
+   "definition": "(#8+#14+#20+#26) / (#8+#10+#12+#14+#16+#18+#20+#22+#24+#26+#28+#30+#32). Independently VERIFIED INR share of identifiable work credits; unaffected by household debits.",
+   "time_window": "90d",
+   "verification_treatment": "Independently VERIFIED INR / identifiable work-credit INR."
+  },
+  "max_income_gap_days_90d": {
+   "data_type": "integer",
+   "definition": "Maximum consecutive ACTUAL INACTIVE CALENDAR DAYS (zero independently VERIFIED work-income days) in [obs_start, obs_end] (90 inclusive dates): leading=(d1-obs_start).days, trailing=(obs_end-dk).days, internal=(d_{i+1}-d_i).days - 1. Max possible = 89 days (when k=1 at a boundary). k=0 -> NaN.",
+   "time_window": "90d",
+   "verification_treatment": "VERIFIED work-income dates in full 90d window only."
+  },
+  "months_of_history": {
+   "data_type": "decimal",
+   "definition": "round(max(#58, #60 if #59 else 0) / 30.0, 2). Longest single-source span in 30d months (0.00-3.00).",
+   "time_window": "90d",
+   "verification_treatment": "Coverage-derived."
+  },
+  "non_income_credits_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT in {TRANSFER_IN, REFUND, LOAN_DISBURSEMENT, CASH_DEPOSIT, OTHER_CREDIT} with status != UNKNOWN.",
+   "time_window": "90d",
+   "verification_treatment": "Classified non-income credits; never counted as work income."
+  },
+  "observation_end": {
+   "data_type": "date",
+   "definition": "End date of 90-day observation window (YYYY-MM-DD).",
+   "time_window": "Window",
+   "verification_treatment": "Metadata"
+  },
+  "observation_start": {
+   "data_type": "date",
+   "definition": "observation_end - 89 days (YYYY-MM-DD); 90 inclusive calendar dates.",
+   "time_window": "Window",
+   "verification_treatment": "Metadata"
+  },
+  "observed_essential_household_spend_30d_inr": {
+   "data_type": "decimal",
+   "definition": "#37 + #38 + #39 (explicit combined observed digital household spend).",
+   "time_window": "30d",
+   "verification_treatment": "MIXED-EVIDENCE CAVEAT: combines VERIFIED, WORKER_CONFIRMED, and PROBABLE digital outflows; excludes cash spend."
+  },
+  "other_verified_work_income_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, OTHER_WORK_INCOME in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "VERIFIED (PLATFORM_MATCH) only."
+  },
+  "other_verified_work_income_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, OTHER_WORK_INCOME in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "VERIFIED (PLATFORM_MATCH) only."
+  },
+  "other_worker_confirmed_work_income_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, OTHER_WORK_INCOME in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "WORKER_CONFIRMED only."
+  },
+  "other_worker_confirmed_work_income_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, OTHER_WORK_INCOME in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "WORKER_CONFIRMED only."
+  },
+  "platform_coverage_applicable": {
+   "data_type": "boolean",
+   "definition": "True if worker is platform-mediated; False for independent/off-platform workers.",
+   "time_window": "90d",
+   "verification_treatment": "Source applicability."
+  },
+  "platform_statement_coverage_days": {
+   "data_type": "integer",
+   "definition": "Days covered by linked platform statements (0-90).",
+   "time_window": "90d",
+   "verification_treatment": "Source coverage."
+  },
+  "probable_customer_payment_income_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, CUSTOMER_PAYMENT in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "PROBABLE only."
+  },
+  "probable_customer_payment_income_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, CUSTOMER_PAYMENT in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "PROBABLE only."
+  },
+  "probable_household_spend_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of DEBIT in {HOUSEHOLD_ESSENTIAL, RENT, UTILITIES, FOOD} in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "PROBABLE only."
+  },
+  "probable_other_work_income_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, OTHER_WORK_INCOME in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "PROBABLE only."
+  },
+  "probable_other_work_income_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, OTHER_WORK_INCOME in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "PROBABLE only."
+  },
+  "probable_platform_income_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, PLATFORM_PAYOUT in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "PROBABLE only."
+  },
+  "probable_platform_income_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, PLATFORM_PAYOUT in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "PROBABLE only."
+  },
+  "probable_tips_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, TIP in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "PROBABLE only."
+  },
+  "probable_tips_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, TIP in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "PROBABLE only."
+  },
+  "probable_work_expenses_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of DEBIT, WORK_EXPENSE in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "PROBABLE only."
+  },
+  "requested_loan_amount_inr": {
+   "data_type": "decimal",
+   "definition": "Worker-requested loan amount (application context only, not repayment capacity).",
+   "time_window": "Application",
+   "verification_treatment": "Context only"
+  },
+  "requested_tenure_days": {
+   "data_type": "integer",
+   "definition": "Worker-requested repayment tenure in days.",
+   "time_window": "Application",
+   "verification_treatment": "Context only"
+  },
+  "top_platform_income_share_90d": {
+   "data_type": "decimal_0_1",
+   "definition": "Largest platform_id share of #8 (verified_platform_income_90d_inr).",
+   "time_window": "90d",
+   "verification_treatment": "VERIFIED PLATFORM_PAYOUT only."
+  },
+  "transaction_count_90d": {
+   "data_type": "integer",
+   "definition": "Total deduplicated Layer A transactions in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "All statuses."
+  },
+  "transaction_verification_rate_90d": {
+   "data_type": "decimal_0_1",
+   "definition": "Share of #54 with verification_status == VERIFIED (independently verified only).",
+   "time_window": "90d",
+   "verification_treatment": "Independently VERIFIED count / #54."
+  },
+  "unclassified_other_credits_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT with UNKNOWN_CREDIT or non-income category + UNKNOWN status.",
+   "time_window": "90d",
+   "verification_treatment": "UNKNOWN non-work credits; never counted as income."
+  },
+  "unclassified_work_credits_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT in {PLATFORM_PAYOUT, CUSTOMER_PAYMENT, TIP, OTHER_WORK_INCOME} with verification_status == UNKNOWN.",
+   "time_window": "90d",
+   "verification_treatment": "UNKNOWN work-category credits; included in income_verification_rate_90d denominator, never counted as verified income."
+  },
+  "unknown_transaction_share_90d": {
+   "data_type": "decimal_0_1",
+   "definition": "Share of #54 with verification_status == UNKNOWN or UNKNOWN_* category.",
+   "time_window": "90d",
+   "verification_treatment": "UNKNOWN share."
+  },
+  "verified_customer_payment_income_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, CUSTOMER_PAYMENT in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "VERIFIED (MERCHANT_OR_INVOICE_MATCH) only."
+  },
+  "verified_customer_payment_income_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, CUSTOMER_PAYMENT in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "VERIFIED (MERCHANT_OR_INVOICE_MATCH) only."
+  },
+  "verified_debt_repayments_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of DEBIT, DEBT_REPAYMENT in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "VERIFIED (BANK_REFERENCE_MATCH) only."
+  },
+  "verified_household_spend_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of DEBIT in {HOUSEHOLD_ESSENTIAL, RENT, UTILITIES, FOOD} in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "VERIFIED only."
+  },
+  "verified_platform_income_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, PLATFORM_PAYOUT in [obs_end-29d, obs_end].",
+   "time_window": "30d",
+   "verification_treatment": "VERIFIED (PLATFORM_MATCH) only."
+  },
+  "verified_platform_income_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, PLATFORM_PAYOUT in [obs_start, obs_end].",
+   "time_window": "90d",
+   "verification_treatment": "VERIFIED (PLATFORM_MATCH) only."
+  },
+  "verified_platform_payout_count_30d": {
+   "data_type": "integer",
+   "definition": "Count of CREDIT, PLATFORM_PAYOUT transactions in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "VERIFIED (PLATFORM_MATCH) only."
+  },
+  "verified_tips_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, TIP in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "VERIFIED (PLATFORM_MATCH) only."
+  },
+  "verified_tips_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, TIP in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "VERIFIED (PLATFORM_MATCH) only."
+  },
+  "verified_work_credit_count_30d": {
+   "data_type": "integer",
+   "definition": "Count of all independently VERIFIED work credits (PLATFORM_PAYOUT, CUSTOMER_PAYMENT, TIP, OTHER_WORK_INCOME) in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "VERIFIED only."
+  },
+  "verified_work_expenses_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of DEBIT, WORK_EXPENSE in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "VERIFIED only."
+  },
+  "weekly_income_cv_90d": {
+   "data_type": "decimal",
+   "definition": "#48 / #47 across the 13 fixed buckets (12x7d + 1x6d partial final bucket).",
+   "time_window": "90d",
+   "verification_treatment": "VERIFIED only."
+  },
+  "weekly_income_mean_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Mean across 13 fixed buckets (12 complete 7-day buckets + 1 final 6-day partial bucket; zero-income buckets = 0.00). Partial-bucket limitation: final bucket spans 6 days, slightly biasing raw weekly mean downward vs. a 91-day window.",
+   "time_window": "90d",
+   "verification_treatment": "VERIFIED only."
+  },
+  "weekly_income_std_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Population std dev (ddof=0) across 13 fixed buckets (12 complete 7-day buckets + 1 final 6-day partial bucket). Partial-bucket limitation documented.",
+   "time_window": "90d",
+   "verification_treatment": "VERIFIED only."
+  },
+  "worker_confirmed_customer_payment_income_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, CUSTOMER_PAYMENT in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "WORKER_CONFIRMED only."
+  },
+  "worker_confirmed_customer_payment_income_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, CUSTOMER_PAYMENT in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "WORKER_CONFIRMED only."
+  },
+  "worker_confirmed_debt_repayments_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of DEBIT, DEBT_REPAYMENT in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "WORKER_CONFIRMED only; explicitly excluded from #41 and #53."
+  },
+  "worker_confirmed_household_spend_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of DEBIT in {HOUSEHOLD_ESSENTIAL, RENT, UTILITIES, FOOD} in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "WORKER_CONFIRMED only."
+  },
+  "worker_confirmed_platform_income_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, PLATFORM_PAYOUT in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "WORKER_CONFIRMED only."
+  },
+  "worker_confirmed_platform_income_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, PLATFORM_PAYOUT in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "WORKER_CONFIRMED only."
+  },
+  "worker_confirmed_tips_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, TIP in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "WORKER_CONFIRMED only."
+  },
+  "worker_confirmed_tips_90d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of CREDIT, TIP in 90d window.",
+   "time_window": "90d",
+   "verification_treatment": "WORKER_CONFIRMED only."
+  },
+  "worker_confirmed_work_expenses_30d_inr": {
+   "data_type": "decimal",
+   "definition": "Sum of DEBIT, WORK_EXPENSE in 30d window.",
+   "time_window": "30d",
+   "verification_treatment": "WORKER_CONFIRMED only."
+  },
+  "worker_id": {
+   "data_type": "string",
+   "definition": "Pseudonymous worker identifier.",
+   "time_window": "Metadata",
+   "verification_treatment": "Metadata"
+  }
+ }
+}

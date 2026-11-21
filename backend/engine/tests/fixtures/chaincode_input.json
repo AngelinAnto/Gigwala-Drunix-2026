@@ -1,0 +1,27 @@
+{
+  "affordabilityBand": "C3_TIGHT",
+  "assessmentId": "GWA-E291D464B27BF9EEBA83BAE1",
+  "capacityBandPerCapita": "C3_TIGHT",
+  "createdAt": "2026-11-19T23:59:59+05:30",
+  "evidenceGrade": "E1",
+  "featureDigest": "7f7cee47872b0e1077d4ef4581369f6b3b3b5cec5b45d794366bdc8bac1fd0a2",
+  "featureSetVersion": "layerB/v2.1",
+  "flags": [
+    "NO_EXISTING_OBLIGATIONS"
+  ],
+  "gaiThousandths": 85010,
+  "modelVersion": "gigwala-gai/1.0.0",
+  "observationEnd": "2026-11-19",
+  "observationStart": "2026-08-22",
+  "policyVersion": "policy/v1.1.0",
+  "reasonCodes": [
+    "REPAYMENT_STRETCHED",
+    "EVIDENCE_STRONG",
+    "INCOME_REGULAR",
+    "NO_EXISTING_OBLIGATIONS"
+  ],
+  "requestedLoanPaise": "1500000",
+  "requestedTenureDays": 30,
+  "routing": "PROCEED_TO_LENDER_UNDERWRITING",
+  "workerHash": "3c0efc1644f97264c174c9ce49b9d27f7f58d84fed6f5acab32eee821a2c4dbb"
+}
