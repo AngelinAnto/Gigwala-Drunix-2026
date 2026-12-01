@@ -38,6 +38,7 @@ _INSECURE_PLACEHOLDERS = {
 _INSECURE_SALTS = {
     "",
     "CHANGE_ME_SALT_FOR_PSEUDONYMOUS_WORKER_HASHES",
+    "gigwala_dev_salt_change_me_before_real_deployment_2026",
 }
 
 
@@ -62,21 +63,29 @@ def load_jwt_secret() -> str:
     return raw
 
 
+_DEV_EPHEMERAL_SALT: str = ""
+
+
 def load_data_salt() -> str:
+    global _DEV_EPHEMERAL_SALT
     raw = os.environ.get("GIGWALA_DATA_SALT", "").strip()
-    if raw in _INSECURE_SALTS:
+    if raw in _INSECURE_SALTS or len(raw) < 16:
         if IS_PRODUCTION:
             raise RuntimeError(
-                "FATAL: GIGWALA_DATA_SALT must be explicitly configured in production."
+                "FATAL: GIGWALA_DATA_SALT must be explicitly configured (>= 16 chars) in production."
             )
-        salt_file = Path(__file__).resolve().parents[2] / "data" / ".salt"
-        if salt_file.exists():
-            file_salt = salt_file.read_text(encoding="utf-8").strip()
-            if file_salt:
-                return file_salt
-        return "gigwala_dev_local_salt_only_do_not_use_in_prod"
-    if IS_PRODUCTION and len(raw) < 16:
-        raise RuntimeError("FATAL: GIGWALA_DATA_SALT must be at least 16 characters in production.")
+        if raw and raw in _INSECURE_SALTS:
+            raise RuntimeError(
+                "FATAL: Refusing to start with a known placeholder GIGWALA_DATA_SALT."
+            )
+        if not _DEV_EPHEMERAL_SALT:
+            _DEV_EPHEMERAL_SALT = secrets.token_hex(24)
+            logger.warning(
+                "GIGWALA_DATA_SALT not set in %s mode; generated an ephemeral dev salt "
+                "(workerHash values will not persist across restarts until GIGWALA_DATA_SALT is set).",
+                APP_ENV,
+            )
+        return _DEV_EPHEMERAL_SALT
     return raw
 
 

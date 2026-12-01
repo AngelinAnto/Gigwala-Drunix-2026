@@ -500,3 +500,65 @@ func TestContractVersionIsStamped(t *testing.T) {
 		t.Fatalf("record not stamped: %+v", record)
 	}
 }
+
+
+func TestPrivateDataCollectionsEnforceMSPAndTransient(t *testing.T) {
+	c := new(GigWalaContract)
+	ctx, stub := newCtx(t, assessorMSP)
+
+	// Missing transient data must fail
+	if _, err := c.RecordPrivateAssessmentEvidence(ctx, "GWA-PDC-01"); err == nil {
+		t.Fatal("expected error when transient map is empty")
+	}
+
+	evBytes, _ := json.Marshal(PrivateEvidenceMetadata{
+		AssessmentID:        "GWA-PDC-01",
+		WorkerHash:          workerHashA,
+		ReconciliationState: "verified",
+		VerifiedShareBps:    9800,
+		EvidenceSource:      "UPLOADED_DOCUMENT_RECONCILIATION",
+		ProvenanceDigest:    digestA,
+		RecordedAt:          "2026-11-01T10:00:00Z",
+	})
+	vaultBytes, _ := json.Marshal(map[string]any{
+		"displayInitials": "Selvi",
+		"consentVersion":  "DPDP-2023-v1",
+		"consentGranted":  true,
+	})
+	stub.TransientMap = map[string][]byte{
+		"evidence_metadata": evBytes,
+		"identity_vault":    vaultBytes,
+	}
+
+	pdcHash, err := c.RecordPrivateAssessmentEvidence(ctx, "GWA-PDC-01")
+	if err != nil {
+		t.Fatalf("record private evidence: %v", err)
+	}
+	if len(pdcHash) != 64 {
+		t.Fatalf("expected 64-char sha256 PDC hash, got %q", pdcHash)
+	}
+
+	// Assessor MSP can read private evidence
+	gotEv, err := c.ReadPrivateAssessmentEvidence(ctx, "GWA-PDC-01")
+	if err != nil {
+		t.Fatalf("assessor read private evidence: %v", err)
+	}
+	if gotEv.ReconciliationState != "verified" || gotEv.VerifiedShareBps != 9800 {
+		t.Fatalf("unexpected private evidence: %+v", gotEv)
+	}
+
+	// Lender MSP CANNOT write or read AssessmentEvidencePrivate (Org1 only)
+	lenderCtx := newCtxWithIdentity(t, stub, lenderMSP)
+	if _, err := c.ReadPrivateAssessmentEvidence(lenderCtx, "GWA-PDC-01"); err == nil || !strings.Contains(err.Error(), "not authorised") {
+		t.Fatalf("lender must not read assessor-only private evidence, got: %v", err)
+	}
+
+	// Lender MSP CAN read masked WorkerConsentVault (returns masked label + hash, never full name)
+	maskedVault, err := c.ReadMaskedWorkerVault(lenderCtx, workerHashA)
+	if err != nil {
+		t.Fatalf("lender read masked vault: %v", err)
+	}
+	if maskedVault.MaskedLabel != "S***" || !maskedVault.ConsentGranted {
+		t.Fatalf("unexpected masked vault: %+v", maskedVault)
+	}
+}

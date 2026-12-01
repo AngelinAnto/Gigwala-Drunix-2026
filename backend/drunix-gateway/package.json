@@ -6,7 +6,6 @@
   "type": "module",
   "dependencies": {
     "@grpc/grpc-js": "^1.14.0",
-    "@hyperledger/fabric-gateway": "^1.10.0",
-    "gigwala-drunix-gateway": "file:"
+    "@hyperledger/fabric-gateway": "^1.10.0"
   }
 }

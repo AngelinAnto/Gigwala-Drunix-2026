@@ -39,6 +39,8 @@ frontend/out/
 .env
 .env.local
 .env.*.local
+.salt
+*.salt
 *.pem
 *.key
 *.cert

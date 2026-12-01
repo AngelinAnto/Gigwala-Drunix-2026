@@ -812,6 +812,8 @@ def process_uploaded_document(
         "doc_id": doc_id,
         "status": status,
         "reconciliation_status": recon_status,
+        "evidence_origin": "UPLOADED_DOCUMENT_RECONCILIATION",
+        "direct_bank_api_verified": False,
         "opening_balance": opening_bal,
         "closing_balance": closing_bal,
         "calculated_closing": calculated_closing,

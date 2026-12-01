@@ -24,11 +24,14 @@ import (
 const (
 	// 1.1.0 adds capacityBandPerCapita. Readers tolerate 1.0.0 records, which
 	// simply carry an empty value; writers always stamp the current version.
-	ContractVersion  = "1.1.0"
-	DocTypeAssessment = "assessment"
-	assessmentIndex  = "assessment~workerHash~assessmentId"
-	eventAnchored    = "AssessmentAnchored"
-	eventDecision    = "DecisionReferenceAnchored"
+	ContractVersion           = "1.1.0"
+	DocTypeAssessment         = "assessment"
+	assessmentIndex           = "assessment~workerHash~assessmentId"
+	eventAnchored             = "AssessmentAnchored"
+	eventDecision             = "DecisionReferenceAnchored"
+	eventPrivateEvidence      = "PrivateEvidenceAnchored"
+	CollectionEvidencePrivate = "AssessmentEvidencePrivate"
+	CollectionConsentVault    = "WorkerConsentVault"
 )
 
 // GigWalaContract holds assessment anchors and repayment obligations.
@@ -450,6 +453,163 @@ func (c *GigWalaContract) RecordDecisionReference(
 // GetContractVersion reports the state schema version this contract writes.
 func (c *GigWalaContract) GetContractVersion(ctx contractapi.TransactionContextInterface) (string, error) {
 	return ContractVersion, nil
+}
+
+// ---------------------------------------------------------------------------
+// Hyperledger Fabric Private Data Collections (PDC)
+// Distinct from off-chain KeyDB caching: transient inputs never reach the
+// Orderer or public ledger state; peers endorse and store private bytes inside
+// collection-level KeyDB/StateDB scoped by collections_config.json MSP rules.
+// ---------------------------------------------------------------------------
+
+// PrivateEvidenceMetadata is stored ONLY inside AssessmentEvidencePrivate (Org1MSP only).
+type PrivateEvidenceMetadata struct {
+	AssessmentID        string `json:"assessmentId"`
+	WorkerHash          string `json:"workerHash"`
+	ReconciliationState string `json:"reconciliationStatus"`
+	VerifiedShareBps    int64  `json:"verifiedShareBps"`
+	EvidenceSource      string `json:"evidenceSource"`
+	ProvenanceDigest    string `json:"provenanceDigest"`
+	AssessorMSP         string `json:"assessorMsp"`
+	RecordedAt          string `json:"recordedAt"`
+}
+
+// MaskedVaultSummary is returned across authorized orgs (Org1MSP & Org2MSP) from WorkerConsentVault.
+type MaskedVaultSummary struct {
+	WorkerHash     string `json:"workerHash"`
+	MaskedLabel    string `json:"maskedLabel"`
+	ConsentVersion string `json:"consentVersion"`
+	ConsentGranted bool   `json:"consentGranted"`
+	PrivateHashHex string `json:"privateHashHex"`
+}
+
+// RecordPrivateAssessmentEvidence stores sensitive verification provenance in
+// AssessmentEvidencePrivate via Fabric TransientMap ("evidence_metadata").
+// Only Assessor MSP (Org1MSP / GigWalaAssessorMSP) can write or read this collection.
+func (c *GigWalaContract) RecordPrivateAssessmentEvidence(
+	ctx contractapi.TransactionContextInterface,
+	assessmentID string,
+) (string, error) {
+	if err := requireNonEmpty("assessmentId", assessmentID); err != nil {
+		return "", err
+	}
+	mspID, err := requireCallerMSP(ctx, "Org1MSP", "GigWalaAssessorMSP")
+	if err != nil {
+		return "", err
+	}
+
+	transient, err := ctx.GetStub().GetTransient()
+	if err != nil {
+		return "", fmt.Errorf("read transient map: %v", err)
+	}
+	rawEvidence, ok := transient["evidence_metadata"]
+	if !ok || len(rawEvidence) == 0 {
+		return "", fmt.Errorf("transient key 'evidence_metadata' is required for PDC storage")
+	}
+
+	var meta PrivateEvidenceMetadata
+	if err := json.Unmarshal(rawEvidence, &meta); err != nil {
+		return "", fmt.Errorf("invalid evidence_metadata JSON: %v", err)
+	}
+	if meta.AssessmentID != "" && meta.AssessmentID != assessmentID {
+		return "", fmt.Errorf("transient assessmentId %q does not match argument %q", meta.AssessmentID, assessmentID)
+	}
+	meta.AssessmentID = assessmentID
+	meta.AssessorMSP = mspID
+
+	encoded, err := json.Marshal(meta)
+	if err != nil {
+		return "", err
+	}
+	if err := ctx.GetStub().PutPrivateData(CollectionEvidencePrivate, assessmentID, encoded); err != nil {
+		return "", fmt.Errorf("put private evidence (%s): %v", CollectionEvidencePrivate, err)
+	}
+
+	sum := sha256.Sum256(encoded)
+	pdcHash := hex.EncodeToString(sum[:])
+
+	// Optional identity/consent vault transient record for Org1MSP + Org2MSP masked queries
+	if vaultBytes, hasVault := transient["identity_vault"]; hasVault && len(vaultBytes) > 0 && meta.WorkerHash != "" {
+		if err := ctx.GetStub().PutPrivateData(CollectionConsentVault, meta.WorkerHash, vaultBytes); err != nil {
+			return "", fmt.Errorf("put consent vault (%s): %v", CollectionConsentVault, err)
+		}
+	}
+
+	if err := ctx.GetStub().SetEvent(eventPrivateEvidence, []byte(pdcHash)); err != nil {
+		return "", fmt.Errorf("emit private evidence event: %v", err)
+	}
+	return pdcHash, nil
+}
+
+// ReadPrivateAssessmentEvidence retrieves private evidence metadata from AssessmentEvidencePrivate.
+// Restricted to Assessor MSP (Org1MSP / GigWalaAssessorMSP).
+func (c *GigWalaContract) ReadPrivateAssessmentEvidence(
+	ctx contractapi.TransactionContextInterface,
+	assessmentID string,
+) (*PrivateEvidenceMetadata, error) {
+	if err := requireNonEmpty("assessmentId", assessmentID); err != nil {
+		return nil, err
+	}
+	if _, err := requireCallerMSP(ctx, "Org1MSP", "GigWalaAssessorMSP"); err != nil {
+		return nil, err
+	}
+	raw, err := ctx.GetStub().GetPrivateData(CollectionEvidencePrivate, assessmentID)
+	if err != nil {
+		return nil, fmt.Errorf("read private evidence: %v", err)
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("private evidence for %s not found or expired", assessmentID)
+	}
+	var meta PrivateEvidenceMetadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, fmt.Errorf("corrupt private evidence: %v", err)
+	}
+	return &meta, nil
+}
+
+// ReadMaskedWorkerVault exposes only masked consent & pseudonymous verification metadata
+// from WorkerConsentVault to authorized assessor or lender orgs (never raw PII).
+func (c *GigWalaContract) ReadMaskedWorkerVault(
+	ctx contractapi.TransactionContextInterface,
+	workerHash string,
+) (*MaskedVaultSummary, error) {
+	if err := isHex64("workerHash", workerHash); err != nil {
+		return nil, err
+	}
+	if _, err := requireCallerMSP(ctx, "Org1MSP", "Org2MSP", "GigWalaAssessorMSP", "LenderBankMSP", "CitiLenderMSP"); err != nil {
+		return nil, err
+	}
+	raw, err := ctx.GetStub().GetPrivateData(CollectionConsentVault, workerHash)
+	if err != nil {
+		return nil, fmt.Errorf("read consent vault: %v", err)
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("vault record for workerHash %s not found", workerHash)
+	}
+	var vault struct {
+		DisplayInitials string `json:"displayInitials"`
+		ConsentVersion  string `json:"consentVersion"`
+		ConsentGranted  bool   `json:"consentGranted"`
+	}
+	if err := json.Unmarshal(raw, &vault); err != nil {
+		return nil, fmt.Errorf("corrupt consent vault payload: %v", err)
+	}
+	hashBytes, err := ctx.GetStub().GetPrivateDataHash(CollectionConsentVault, workerHash)
+	hashHex := ""
+	if err == nil && len(hashBytes) > 0 {
+		hashHex = hex.EncodeToString(hashBytes)
+	}
+	masked := "W***"
+	if len(vault.DisplayInitials) > 0 {
+		masked = vault.DisplayInitials[:1] + "***"
+	}
+	return &MaskedVaultSummary{
+		WorkerHash:     workerHash,
+		MaskedLabel:    masked,
+		ConsentVersion: vault.ConsentVersion,
+		ConsentGranted: vault.ConsentGranted,
+		PrivateHashHex: hashHex,
+	}, nil
 }
 
 func validateInput(in *AssessmentInput) error {

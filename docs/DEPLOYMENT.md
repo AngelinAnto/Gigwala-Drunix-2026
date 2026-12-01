@@ -29,12 +29,11 @@ docker compose -f docker-compose.infra.yml up -d yugabyte keydb
 ```
 
 ### Step B: Start DRUNIX Hyperledger Fabric Network & Deploy Chaincode
-1. Ensure DRUNIX peer, committing peer, validation service (VSCC), and orderer containers are running on channel `gigwala-channel` (see `teammate-ref/drunix-network/test-network/`).
-2. Package & deploy `backend/chaincode/assessment_registry.go` as chaincode `assessment-registry` with Org1 (`GigWalaAssessorMSP` / `Org1MSP`) and Org2 (`CitiLenderMSP` / `Org2MSP`).
-3. Install Node dependencies for the Fabric Gateway bridge:
+1. Use the reproducible deployment artifacts in `deploy/drunix/` (see [deploy/drunix/README.md](../deploy/drunix/README.md)) to bring up the orderer, Org1/Org2 peers, and channel `gigwala-channel`, and deploy `backend/chaincode/assessment_registry.go` with `deploy/drunix/collections_config.json` (`./setup_drunix_network.sh`).
+2. Install Node dependencies for the Fabric Gateway bridge with Node 22:
    ```bash
    cd gigwala/backend/drunix-gateway
-   npm install --omit=dev
+   npm ci --omit=dev
    ```
 
 ### Step C: Configure `.env` for Production
@@ -51,15 +50,15 @@ Set all required variables from `.env.example`:
 ```bash
 cd gigwala/backend
 python app/core/database.py
-# Optional if migrating existing local SQLite data:
-python scripts/migrate_sqlite_to_yugabyte.py gigwala.db
+# Optional if migrating existing local SQLite data (safe idempotent skip or upsert + count/checksum verification):
+python scripts/migrate_sqlite_to_yugabyte.py gigwala.db --on-conflict skip
 ```
 
 ### Step E: Provision Admin & Lender Accounts Securely
-Public `/api/auth/register` creates **worker** accounts only. Provision privileged accounts via CLI:
+Public `/api/auth/register` creates **worker** accounts only. Provision privileged accounts via CLI (passwords are prompted interactively via `getpass`, never passed via CLI args):
 ```bash
-python scripts/provision_user.py --role admin --email admin@yourorg.in --password "<StrongPass123>" --name "System Admin"
-python scripts/provision_user.py --role lender --email lender@bank.in --password "<StrongPass123>" --name "Credit Officer" --institution "Partner Bank"
+python scripts/provision_user.py --role admin --email admin@yourorg.in --name "System Admin"
+python scripts/provision_user.py --role lender --email lender@bank.in --name "Credit Officer" --institution "Partner Bank"
 ```
 
 ### Step F: Verify `/api/health`

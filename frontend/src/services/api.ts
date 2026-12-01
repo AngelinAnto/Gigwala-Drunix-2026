@@ -141,6 +141,10 @@ export interface DrunixBlock {
   block_number: number;
   prev_block_hash: string;
   block_hash: string;
+  fabric_tx_id?: string;
+  fabric_block_number?: number;
+  local_audit_digest?: string;
+  pdc_evidence_hash?: string;
   channel: string;
   assessor_msp: string;
   affordability_band: string;

@@ -20,6 +20,8 @@ test('DrunixExplorer and AdminDashboard show authentic status without hardcoded 
   assert.doesNotMatch(explorer, /YugabyteDB-compatible/);
   assert.match(explorer, /REAL_NETWORK/);
   assert.match(explorer, /SQLite \(Local Dev Only\)/);
+  assert.match(explorer, /Local Audit-Chain Digest \(not Fabric block hash\)/);
+  assert.match(explorer, /Fabric Transaction ID/);
 
   const admin = fs.readFileSync(path.join(srcDir, 'pages/AdminDashboard.tsx'), 'utf8');
   assert.match(admin, /SQLite \(Local Dev Only\)/);

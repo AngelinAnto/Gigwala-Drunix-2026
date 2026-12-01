@@ -12,6 +12,7 @@ Production-hardened Tornado REST API enforcing:
 
 import os
 import sys
+import hmac
 import json
 import uuid
 import logging
@@ -129,6 +130,19 @@ class BaseHandler(tornado.web.RequestHandler):
         user_row = execute_one("SELECT id, is_active, role FROM users WHERE id = ?", (payload["sub"],))
         if not user_row or not user_row.get("is_active"):
             self.write_json({"error": "Account disabled or not found."}, 401)
+            raise tornado.web.Finish()
+        # Enforce live role parity so demoted/modified users cannot retain stale JWT privileges
+        if user_row.get("role") != payload.get("role"):
+            record_audit(
+                action="TOKEN_ROLE_MISMATCH_REJECTED",
+                entity_type="users",
+                entity_id=payload["sub"],
+                details={"tokenRole": payload.get("role"), "currentRole": user_row.get("role")},
+                user_id=payload["sub"],
+                role=user_row.get("role"),
+                ip_address=self.client_ip(),
+            )
+            self.write_json({"error": "Token role no longer matches account role. Please sign in again."}, 401)
             raise tornado.web.Finish()
         if allowed_roles and payload.get("role") not in allowed_roles:
             self.write_json({"error": "Forbidden. Insufficient role permissions."}, 403)
@@ -1214,7 +1228,12 @@ class AdminUsersHandler(BaseHandler):
 
 class AdminProvisionUserHandler(BaseHandler):
     def post(self):
-        """Admin-only provisioning endpoint for lender or admin accounts."""
+        """
+        Admin-only provisioning endpoint for lender or admin accounts.
+        Provisioning an admin account additionally requires a valid X-Admin-Provision-Token
+        matching ADMIN_PROVISION_TOKEN (>= 24 chars, non-placeholder); otherwise additional
+        admins must be provisioned out-of-band via scripts/provision_user.py.
+        """
         auth = self.require_auth(["admin"])
         data = self.get_json_body()
         email = str(data.get("email", "")).strip().lower()
@@ -1226,6 +1245,31 @@ class AdminProvisionUserHandler(BaseHandler):
         if role not in {"lender", "admin"}:
             self.write_json({"error": "Provisioning endpoint is for 'lender' or 'admin' accounts"}, 400)
             return
+
+        if role == "admin":
+            expected_tok = os.environ.get("ADMIN_PROVISION_TOKEN", "").strip()
+            supplied_tok = self.request.headers.get("X-Admin-Provision-Token", "").strip()
+            if (
+                not expected_tok
+                or len(expected_tok) < 24
+                or expected_tok.startswith("CHANGE_ME")
+                or not supplied_tok
+                or not hmac.compare_digest(expected_tok, supplied_tok)
+            ):
+                record_audit(
+                    action="ADMIN_PROVISION_DENIED",
+                    entity_type="users",
+                    entity_id=email or "unknown",
+                    details={"attemptedRole": "admin", "reason": "missing_or_invalid_provision_token"},
+                    user_id=auth["sub"],
+                    role="admin",
+                    ip_address=self.client_ip(),
+                )
+                self.write_json(
+                    {"error": "Admin HTTP provisioning requires valid ADMIN_PROVISION_TOKEN configuration and X-Admin-Provision-Token header. Use scripts/provision_user.py CLI instead."},
+                    403,
+                )
+                return
         if not email or "@" not in email or not name:
             self.write_json({"error": "Valid email and name required"}, 400)
             return

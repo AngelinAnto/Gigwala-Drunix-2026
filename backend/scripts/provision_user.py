@@ -1,12 +1,14 @@
 """
 Secure Administrative Provisioning CLI for Admin & Lender Accounts.
 Public registration only allows 'worker' accounts; admin and lender accounts
-must be provisioned out-of-band via this script or an authenticated admin endpoint.
+must be provisioned out-of-band via this script (using getpass prompt or piped stdin,
+never CLI password flags that leak into shell history or process listings).
 """
 
 import os
 import sys
 import uuid
+import getpass
 import argparse
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +29,7 @@ def provision_privileged_user(
     institution_name: str = "Partner Financial Institution",
     institution_type: str = "NBFC",
     license_number: str = "",
+    provisioned_by: str = "cli_operator",
 ) -> dict:
     init_db()
     role = role.strip().lower()
@@ -63,30 +66,55 @@ def provision_privileged_user(
             )
 
     record_audit(
-        action="PRIVILEGED_USER_PROVISIONED",
+        action="PRIVILEGED_USER_PROVISIONED_CLI",
         entity_type="users",
         entity_id=user_id,
-        details={"role": role, "email": email},
+        details={"role": role, "email": email, "provisionedBy": provisioned_by},
         user_id=user_id,
         role="system_cli",
+        ip_address="cli-local",
     )
     return {"user_id": user_id, "email": email, "role": role, "name": name}
 
 
+def _read_password_securely(from_stdin: bool = False) -> str:
+    if from_stdin:
+        if sys.stdin.isatty():
+            raise ValueError("--password-stdin requires piped stdin input")
+        pw = sys.stdin.readline().rstrip("\r\n")
+        if not pw:
+            raise ValueError("Empty password on stdin")
+        return pw
+
+    pw = getpass.getpass("Enter password for new privileged user: ")
+    pw2 = getpass.getpass("Confirm password: ")
+    if pw != pw2:
+        raise ValueError("Passwords do not match")
+    return pw
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Provision GigWala Admin or Lender account")
+    parser = argparse.ArgumentParser(
+        description="Securely provision GigWala Admin or Lender account (prompts for password via getpass)",
+        allow_abbrev=False,
+    )
     parser.add_argument("--email", required=True)
-    parser.add_argument("--password", required=True)
     parser.add_argument("--role", required=True, choices=["admin", "lender"])
     parser.add_argument("--name", required=True)
     parser.add_argument("--phone", default="")
     parser.add_argument("--institution", default="Partner Bank / NBFC")
     parser.add_argument("--license", default="")
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read password from piped stdin instead of interactive prompt (never pass via CLI flags)",
+    )
     args = parser.parse_args()
 
+    password = _read_password_securely(from_stdin=args.password_stdin)
     res = provision_privileged_user(
         email=args.email,
-        password=args.password,
+        password=password,
         role=args.role,
         name=args.name,
         phone=args.phone,

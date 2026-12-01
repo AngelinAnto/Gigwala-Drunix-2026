@@ -134,6 +134,55 @@ async function main() {
       return;
     }
 
+    if (cmd === 'submit-private-evidence') {
+      const transientData = {};
+      if (input.evidenceMetadata) {
+        transientData.evidence_metadata = Buffer.from(
+          typeof input.evidenceMetadata === 'string'
+            ? input.evidenceMetadata
+            : JSON.stringify(input.evidenceMetadata)
+        );
+      }
+      if (input.identityVault) {
+        transientData.identity_vault = Buffer.from(
+          typeof input.identityVault === 'string'
+            ? input.identityVault
+            : JSON.stringify(input.identityVault)
+        );
+      }
+      const commit = await contract.submitAsync('RecordPrivateAssessmentEvidence', {
+        arguments: [input.assessmentId],
+        transientData,
+      });
+      const pdcHash = utf8Decoder.decode(commit.getResult());
+      const status = await commit.getStatus();
+      if (!status.successful) {
+        throw new Error(`Fabric PDC commit failed for tx ${status.transactionId} with code ${status.code}`);
+      }
+      console.log(
+        JSON.stringify({
+          ok: true,
+          committed: true,
+          txId: status.transactionId,
+          blockNumber: Number(status.blockNumber),
+          pdcHash,
+        })
+      );
+      return;
+    }
+
+    if (cmd === 'read-private-evidence') {
+      const resBytes = await contract.evaluateTransaction('ReadPrivateAssessmentEvidence', input.assessmentId);
+      console.log(JSON.stringify({ ok: true, evidence: JSON.parse(utf8Decoder.decode(resBytes)) }));
+      return;
+    }
+
+    if (cmd === 'read-masked-vault') {
+      const resBytes = await contract.evaluateTransaction('ReadMaskedWorkerVault', input.workerHash);
+      console.log(JSON.stringify({ ok: true, vault: JSON.parse(utf8Decoder.decode(resBytes)) }));
+      return;
+    }
+
     if (cmd === 'submit-decision') {
       const { assessmentId, decisionRef, decidedAt } = input;
       const commit = await contract.submitAsync('RecordDecisionReference', {

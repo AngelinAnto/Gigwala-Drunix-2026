@@ -1,6 +1,6 @@
 [
   {
-    "name": "WorkerIdentityVault",
+    "name": "WorkerConsentVault",
     "policy": "OR('Org1MSP.member', 'Org2MSP.member')",
     "requiredPeerCount": 1,
     "maxPeerCount": 1,
@@ -9,7 +9,7 @@
     "memberOnlyWrite": true
   },
   {
-    "name": "WorkerTransientEvidence",
+    "name": "AssessmentEvidencePrivate",
     "policy": "OR('Org1MSP.member')",
     "requiredPeerCount": 0,
     "maxPeerCount": 1,

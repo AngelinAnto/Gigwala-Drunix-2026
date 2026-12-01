@@ -199,17 +199,37 @@ const DrunixExplorer: React.FC = () => {
             ) : (
               <div className="p-5 space-y-4">
                 <div className="bg-slate-700/50 rounded-xl p-4">
-                  <p className="text-xs text-slate-400 mb-1">Assessment ID</p>
-                  <p className="text-white text-xs font-mono break-all">{selected.assessment_id}</p>
+                  <p className="text-xs text-slate-400 mb-1">
+                    {selected.fabric_tx_id ? 'Fabric Transaction ID' : 'Simulated Transaction ID'}
+                  </p>
+                  <p className="text-white text-xs font-mono break-all">{selected.fabric_tx_id || selected.tx_id}</p>
+                </div>
+                <div className="bg-slate-700/50 rounded-xl p-4">
+                  <p className="text-xs text-slate-400 mb-1">
+                    {selected.fabric_block_number !== undefined && selected.fabric_block_number !== null
+                      ? 'Fabric Commit Block #'
+                      : 'Simulated Ledger Sequence #'}
+                  </p>
+                  <p className="text-white text-xs font-mono">
+                    {selected.fabric_block_number ?? selected.block_number}
+                  </p>
                 </div>
                 <div className="bg-slate-700/50 rounded-xl p-4">
                   <p className="text-xs text-slate-400 mb-1">Feature Digest (SHA-256)</p>
                   <p className="text-sky-300 text-xs font-mono break-all">{selected.feature_digest}</p>
                 </div>
                 <div className="bg-slate-700/50 rounded-xl p-4">
-                  <p className="text-xs text-slate-400 mb-1">Block Hash</p>
-                  <p className="text-violet-300 text-xs font-mono break-all">{selected.block_hash}</p>
+                  <p className="text-xs text-slate-400 mb-1">Local Audit-Chain Digest (not Fabric block hash)</p>
+                  <p className="text-violet-300 text-xs font-mono break-all">
+                    {selected.local_audit_digest || selected.block_hash || '—'}
+                  </p>
                 </div>
+                {selected.pdc_evidence_hash && (
+                  <div className="bg-slate-700/50 rounded-xl p-4">
+                    <p className="text-xs text-slate-400 mb-1">Fabric PDC Evidence Hash (AssessmentEvidencePrivate)</p>
+                    <p className="text-emerald-300 text-xs font-mono break-all">{selected.pdc_evidence_hash}</p>
+                  </div>
+                )}
 
                 {verifying && (
                   <div className="flex items-center gap-2 text-slate-400 text-sm">

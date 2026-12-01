@@ -30,7 +30,7 @@ from app.core.database import (
     transaction,
 )
 from app.core.keydb import set_transient_json
-from app.drunix.adapter import anchor_assessment, DrunixNetworkError
+from app.drunix.adapter import anchor_assessment, anchor_private_evidence, DrunixNetworkError
 from app.services.document_service import reconcile_worker_documents
 
 logger = logging.getLogger("gigwala.assessment_service")
@@ -332,10 +332,29 @@ def generate_assessment_for_worker(
             ),
         )
 
-    # Anchor to DRUNIX (real network fails honestly without faking commit)
+    # Anchor public assessment proof to DRUNIX & private evidence metadata to Fabric PDC
     chaincode_payload = assessment.to_chaincode_input()
     try:
         drunix_result = anchor_assessment(chaincode_payload)
+        pdc_res = anchor_private_evidence(
+            assessment_id=assessment.assessment_id,
+            worker_hash=assessment.worker_hash,
+            evidence_metadata={
+                "assessmentId": assessment.assessment_id,
+                "workerHash": assessment.worker_hash,
+                "reconciliationStatus": recon["reconciliation_status"],
+                "verifiedShareBps": int(round(inc_verif_rate * 10000)),
+                "evidenceSource": "UPLOADED_DOCUMENT_RECONCILIATION",
+                "provenanceDigest": assessment.feature_digest,
+                "recordedAt": now,
+            },
+            vault_metadata={
+                "displayInitials": worker["full_name"],
+                "consentVersion": worker.get("consent_version") or "DPDP-2023-v1",
+                "consentGranted": bool(worker.get("consent_given")),
+            },
+        )
+        drunix_result["pdc"] = pdc_res
     except DrunixNetworkError as net_err:
         drunix_result = {
             "status": "failed",

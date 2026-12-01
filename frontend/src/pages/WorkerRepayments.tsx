@@ -84,7 +84,7 @@ const WorkerRepayments: React.FC = () => {
                 </div>
               </div>
               <div className="mt-4 p-3 bg-sky-900/20 border border-sky-500/20 rounded-xl">
-                <p className="text-sky-300 text-xs">ℹ️ Your lender confirms each payment after receiving it. Payment is processed outside this platform.</p>
+                <p className="text-sky-300 text-xs">ℹ️ Paid statuses reflect <strong>lender-confirmed external payments</strong> (not direct bank/UPI API verification). All payments occur outside GigWala.</p>
               </div>
             </div>
 

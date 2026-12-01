@@ -211,10 +211,11 @@ def validate_chaincode_payload(payload: Dict[str, Any]) -> Tuple[bool, Optional[
 
 
 def get_latest_block_info() -> Tuple[int, str]:
-    row = execute_one("SELECT block_number, block_hash FROM drunix_ledger ORDER BY block_number DESC LIMIT 1")
+    row = execute_one("SELECT block_number, local_audit_digest, block_hash FROM drunix_ledger ORDER BY block_number DESC LIMIT 1")
     if row:
-        return int(row["block_number"]), str(row["block_hash"])
-    return 0, "0000000000000000000000000000000000000000000000000000000000000000"
+        digest = row.get("local_audit_digest") or row.get("block_hash") or ("0" * 64)
+        return int(row["block_number"]), str(digest)
+    return 0, "0" * 64
 
 
 def anchor_assessment(payload: Dict[str, Any], assessor_msp: Optional[str] = None) -> Dict[str, Any]:
@@ -240,8 +241,8 @@ def anchor_assessment(payload: Dict[str, Any], assessor_msp: Optional[str] = Non
             gw_res = _invoke_gateway("submit-assessment", {"payload": payload_json}, role="assessor")
             tx_id = gw_res["txId"]
             block_num = int(gw_res.get("blockNumber") or 0)
-            _, prev_hash = get_latest_block_info()
-            block_hash = hashlib.sha256(f"{prev_hash}:{tx_id}:{payload_json}".encode("utf-8")).hexdigest()
+            _, prev_audit_digest = get_latest_block_info()
+            local_audit_digest = hashlib.sha256(f"{prev_audit_digest}:{tx_id}:{payload_json}".encode("utf-8")).hexdigest()
             status = "committed"
 
             with transaction() as conn:
@@ -249,10 +250,11 @@ def anchor_assessment(payload: Dict[str, Any], assessor_msp: Optional[str] = Non
                 cur.execute("""
                     INSERT INTO drunix_ledger (
                         id, assessment_id, worker_hash, feature_digest, tx_id,
-                        block_number, prev_block_hash, block_hash, channel,
-                        assessor_msp, affordability_band, evidence_grade, routing,
+                        block_number, prev_block_hash, block_hash,
+                        fabric_tx_id, fabric_block_number, local_audit_digest,
+                        channel, assessor_msp, affordability_band, evidence_grade, routing,
                         status, network_mode, gateway_endpoint, raw_payload_json, timestamp
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL_NETWORK', ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'REAL_NETWORK', ?, ?, ?)
                 """, (
                     f"blk_real_{tx_id[:16]}",
                     payload["assessmentId"],
@@ -260,8 +262,11 @@ def anchor_assessment(payload: Dict[str, Any], assessor_msp: Optional[str] = Non
                     payload["featureDigest"],
                     tx_id,
                     block_num,
-                    prev_hash,
-                    block_hash,
+                    prev_audit_digest,
+                    "",  # Never store a locally computed hash as the Fabric block hash
+                    tx_id,
+                    block_num,
+                    local_audit_digest,
                     channel,
                     msp,
                     payload["affordabilityBand"],
@@ -281,15 +286,25 @@ def anchor_assessment(payload: Dict[str, Any], assessor_msp: Optional[str] = Non
                 action="DRUNIX_ANCHOR_ASSESSMENT",
                 entity_type="drunix_ledger",
                 entity_id=tx_id,
-                details={"assessmentId": payload["assessmentId"], "blockNumber": block_num, "mode": "REAL_NETWORK", "status": status},
+                details={
+                    "assessmentId": payload["assessmentId"],
+                    "fabricTxId": tx_id,
+                    "fabricBlockNumber": block_num,
+                    "localAuditDigest": local_audit_digest,
+                    "mode": "REAL_NETWORK",
+                    "status": status,
+                },
             )
             return {
                 "status": "committed",
                 "is_simulation": False,
                 "network_mode": "REAL_NETWORK",
                 "txId": tx_id,
+                "fabricTxId": tx_id,
                 "blockNumber": block_num,
-                "blockHash": block_hash,
+                "fabricBlockNumber": block_num,
+                "blockHash": None,
+                "localAuditDigest": local_audit_digest,
                 "channel": channel,
                 "assessorMsp": msp,
                 "gatewayEndpoint": peer_ep,
@@ -342,13 +357,13 @@ def anchor_assessment(payload: Dict[str, Any], assessor_msp: Optional[str] = Non
             )
             raise DrunixNetworkError(str(exc)) from exc
 
-    # SIMULATION mode (explicitly marked simulated, never 'committed')
-    prev_block_num, prev_block_hash = get_latest_block_info()
+    # SIMULATION mode (explicitly marked simulated, never 'committed' or real Fabric block)
+    prev_block_num, prev_audit_hash = get_latest_block_info()
     new_block_num = prev_block_num + 1
     tx_input = f"{payload['assessmentId']}:{payload['featureDigest']}:{new_block_num}:{time.time()}"
     tx_id = "sim_tx_0x" + hashlib.sha256(tx_input.encode("utf-8")).hexdigest()[:48]
-    block_content = f"{prev_block_hash}:{tx_id}:{payload_json}"
-    block_hash = hashlib.sha256(block_content.encode("utf-8")).hexdigest()
+    block_content = f"{prev_audit_hash}:{tx_id}:{payload_json}"
+    local_audit_digest = hashlib.sha256(block_content.encode("utf-8")).hexdigest()
     status = "simulated"
 
     with transaction() as conn:
@@ -356,10 +371,11 @@ def anchor_assessment(payload: Dict[str, Any], assessor_msp: Optional[str] = Non
         cur.execute("""
             INSERT INTO drunix_ledger (
                 id, assessment_id, worker_hash, feature_digest, tx_id,
-                block_number, prev_block_hash, block_hash, channel,
-                assessor_msp, affordability_band, evidence_grade, routing,
+                block_number, prev_block_hash, block_hash,
+                fabric_tx_id, fabric_block_number, local_audit_digest,
+                channel, assessor_msp, affordability_band, evidence_grade, routing,
                 status, network_mode, raw_payload_json, timestamp
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SIMULATION', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 'SIMULATION', ?, ?)
         """, (
             f"blk_sim_{new_block_num}_{int(time.time() * 1000)}",
             payload["assessmentId"],
@@ -367,8 +383,9 @@ def anchor_assessment(payload: Dict[str, Any], assessor_msp: Optional[str] = Non
             payload["featureDigest"],
             tx_id,
             new_block_num,
-            prev_block_hash,
-            block_hash,
+            prev_audit_hash,
+            "",  # Not a real Fabric block hash
+            local_audit_digest,
             channel,
             msp,
             payload["affordabilityBand"],
@@ -387,7 +404,7 @@ def anchor_assessment(payload: Dict[str, Any], assessor_msp: Optional[str] = Non
         action="DRUNIX_ANCHOR_ASSESSMENT",
         entity_type="drunix_ledger",
         entity_id=tx_id,
-        details={"assessmentId": payload["assessmentId"], "blockNumber": new_block_num, "mode": "SIMULATION", "status": status},
+        details={"assessmentId": payload["assessmentId"], "simSequence": new_block_num, "localAuditDigest": local_audit_digest, "mode": "SIMULATION", "status": status},
     )
 
     return {
@@ -395,11 +412,72 @@ def anchor_assessment(payload: Dict[str, Any], assessor_msp: Optional[str] = Non
         "is_simulation": True,
         "network_mode": "SIMULATION",
         "txId": tx_id,
+        "fabricTxId": None,
         "blockNumber": new_block_num,
-        "blockHash": block_hash,
+        "fabricBlockNumber": None,
+        "blockHash": None,
+        "localAuditDigest": local_audit_digest,
         "channel": channel,
         "assessorMsp": msp,
         "anchoredAt": now,
+    }
+
+
+def anchor_private_evidence(
+    assessment_id: str,
+    worker_hash: str,
+    evidence_metadata: Dict[str, Any],
+    vault_metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Submits private verification metadata to Hyperledger Fabric Private Data Collections
+    (`AssessmentEvidencePrivate` for Org1MSP, `WorkerConsentVault` for Org1MSP+Org2MSP)
+    via transient data (distinct from off-chain KeyDB TTL storage).
+    """
+    mode = get_drunix_mode()
+    payload_bytes = json.dumps(evidence_metadata, sort_keys=True).encode("utf-8")
+    pdc_hash = hashlib.sha256(payload_bytes).hexdigest()
+
+    if mode == "REAL_NETWORK":
+        gw_res = _invoke_gateway(
+            "submit-private-evidence",
+            {
+                "assessmentId": assessment_id,
+                "evidenceMetadata": evidence_metadata,
+                "identityVault": vault_metadata,
+            },
+            role="assessor",
+        )
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE drunix_ledger SET pdc_evidence_hash = ? WHERE assessment_id = ?",
+                (gw_res.get("pdcHash") or pdc_hash, assessment_id),
+            )
+        record_audit(
+            action="DRUNIX_PDC_EVIDENCE_STORED",
+            entity_type="drunix_pdc",
+            entity_id=assessment_id,
+            details={"collection": "AssessmentEvidencePrivate", "pdcHash": gw_res.get("pdcHash"), "txId": gw_res.get("txId"), "mode": "REAL_NETWORK"},
+        )
+        return {
+            "status": "committed",
+            "is_simulation": False,
+            "collection": "AssessmentEvidencePrivate",
+            "pdcHash": gw_res.get("pdcHash") or pdc_hash,
+            "fabricTxId": gw_res.get("txId"),
+            "fabricBlockNumber": gw_res.get("blockNumber"),
+        }
+
+    with transaction() as conn:
+        conn.execute(
+            "UPDATE drunix_ledger SET pdc_evidence_hash = ? WHERE assessment_id = ?",
+            (pdc_hash, assessment_id),
+        )
+    return {
+        "status": "simulated",
+        "is_simulation": True,
+        "collection": "AssessmentEvidencePrivate (simulated)",
+        "pdcHash": pdc_hash,
     }
 
 
@@ -489,7 +567,7 @@ def verify_feature_digest_on_chain(assessment_id: str, current_digest: str) -> D
             rec = res["record"]
             anchored_digest = rec["featureDigest"]
             matches = (anchored_digest == current_digest)
-            local_row = execute_one("SELECT block_number, block_hash, channel, timestamp FROM drunix_ledger WHERE assessment_id = ?", (assessment_id,))
+            local_row = execute_one("SELECT block_number, fabric_block_number, fabric_tx_id, local_audit_digest, channel, timestamp FROM drunix_ledger WHERE assessment_id = ?", (assessment_id,))
             return {
                 "verified": matches,
                 "tampered": not matches,
@@ -502,8 +580,10 @@ def verify_feature_digest_on_chain(assessment_id: str, current_digest: str) -> D
                 "computed_digest": current_digest,
                 "submittedDigest": current_digest,
                 "txId": rec.get("txId"),
-                "blockNumber": local_row["block_number"] if local_row else None,
-                "blockHash": local_row["block_hash"] if local_row else None,
+                "fabricTxId": rec.get("txId"),
+                "blockNumber": local_row.get("fabric_block_number") if local_row else None,
+                "fabricBlockNumber": local_row.get("fabric_block_number") if local_row else None,
+                "localAuditDigest": local_row.get("local_audit_digest") if local_row else None,
                 "channel": os.environ.get("DRUNIX_CHANNEL", DRUNIX_CHANNEL),
                 "timestamp": rec.get("createdAt"),
             }
@@ -541,8 +621,10 @@ def verify_feature_digest_on_chain(assessment_id: str, current_digest: str) -> D
         "computed_digest": current_digest,
         "submittedDigest": current_digest,
         "blockNumber": row["block_number"],
-        "blockHash": row["block_hash"],
+        "fabricBlockNumber": row.get("fabric_block_number"),
+        "localAuditDigest": row.get("local_audit_digest") or row.get("block_hash"),
         "txId": row["tx_id"],
+        "fabricTxId": row.get("fabric_tx_id"),
         "status": row["status"],
         "channel": row["channel"],
         "timestamp": row["timestamp"],

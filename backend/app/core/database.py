@@ -257,6 +257,10 @@ def _ensure_extra_columns(conn: _ConnectionWrapper) -> None:
         ("drunix_ledger", "network_mode", "TEXT DEFAULT 'SIMULATION'"),
         ("drunix_ledger", "gateway_endpoint", "TEXT"),
         ("drunix_ledger", "error_message", "TEXT"),
+        ("drunix_ledger", "fabric_tx_id", "TEXT"),
+        ("drunix_ledger", "fabric_block_number", "INTEGER"),
+        ("drunix_ledger", "local_audit_digest", "TEXT"),
+        ("drunix_ledger", "pdc_evidence_hash", "TEXT"),
     ]
     cur = conn.cursor()
     for table, col, col_def in alterations:

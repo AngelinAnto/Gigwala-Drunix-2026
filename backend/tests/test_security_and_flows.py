@@ -534,3 +534,247 @@ def test_drunix_real_network_fails_honestly_never_fakes_committed():
             os.environ["DRUNIX_PEER_ENDPOINT"] = orig_ep
         else:
             os.environ.pop("DRUNIX_PEER_ENDPOINT", None)
+
+
+class TestAuthRoleParityAndProvisioning(AsyncHTTPTestCase):
+    def get_app(self):
+        return make_app()
+
+    def setUp(self):
+        super().setUp()
+        _setup_clean_db()
+
+    def _headers(self, token, extra=None):
+        h = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        if extra:
+            h.update(extra)
+        return h
+
+    def test_jwt_rejected_when_db_role_changed(self):
+        _create_user_and_profile("u_demote", "demote@x.demo", "admin", "Demoted Admin")
+        tok_admin = create_access_token("u_demote", "admin", "demote@x.demo", "Demoted Admin")
+
+        # Token works while DB role matches JWT role
+        assert self.fetch("/api/admin/stats", headers=self._headers(tok_admin)).code == 200
+
+        # Demote user in DB -> stale admin JWT must be rejected with 401 & audited
+        with db_mod.transaction() as conn:
+            conn.execute("UPDATE users SET role = 'worker' WHERE id = 'u_demote'")
+
+        res = self.fetch("/api/admin/stats", headers=self._headers(tok_admin))
+        assert res.code == 401
+        audit = db_mod.execute_one(
+            "SELECT action FROM audit_logs WHERE entity_id = 'u_demote' AND action = 'TOKEN_ROLE_MISMATCH_REJECTED'"
+        )
+        assert audit is not None
+
+    def test_admin_http_provisioning_requires_provision_token(self):
+        _create_user_and_profile("u_sup_adm", "supadm@x.demo", "admin", "Super Admin")
+        tok_adm = create_access_token("u_sup_adm", "admin", "supadm@x.demo", "Super Admin")
+
+        orig_tok = os.environ.get("ADMIN_PROVISION_TOKEN")
+        try:
+            os.environ["ADMIN_PROVISION_TOKEN"] = "secure_admin_provision_token_min_24_chars"
+
+            # Missing X-Admin-Provision-Token header -> 403 + audited denial
+            res_deny = self.fetch(
+                "/api/admin/users/provision",
+                method="POST",
+                headers=self._headers(tok_adm),
+                body=json.dumps({
+                    "email": "newadm@x.demo",
+                    "password": "StrongPassword123!",
+                    "role": "admin",
+                    "name": "New Admin",
+                }),
+            )
+            assert res_deny.code == 403
+            denied_log = db_mod.execute_one(
+                "SELECT action FROM audit_logs WHERE action = 'ADMIN_PROVISION_DENIED'"
+            )
+            assert denied_log is not None
+
+            # Valid X-Admin-Provision-Token header -> 201
+            res_ok = self.fetch(
+                "/api/admin/users/provision",
+                method="POST",
+                headers=self._headers(tok_adm, {"X-Admin-Provision-Token": os.environ["ADMIN_PROVISION_TOKEN"]}),
+                body=json.dumps({
+                    "email": "newadm@x.demo",
+                    "password": "StrongPassword123!",
+                    "role": "admin",
+                    "name": "New Admin",
+                }),
+            )
+            assert res_ok.code == 201
+        finally:
+            if orig_tok is not None:
+                os.environ["ADMIN_PROVISION_TOKEN"] = orig_tok
+            else:
+                os.environ.pop("ADMIN_PROVISION_TOKEN", None)
+
+
+def test_provision_cli_rejects_password_flag():
+    import subprocess
+    script_path = backend_dir / "scripts" / "provision_user.py"
+    proc = subprocess.run(
+        [sys.executable, str(script_path), "--email", "a@b.c", "--role", "admin", "--name", "A", "--password", "leak"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "unrecognized arguments: --password" in proc.stderr
+
+
+def test_data_salt_no_file_fallback_and_production_requirement(tmp_path):
+    from app.core import config as cfg_mod
+
+    orig_salt = os.environ.get("GIGWALA_DATA_SALT")
+    orig_prod = cfg_mod.IS_PRODUCTION
+    orig_eph = cfg_mod._DEV_EPHEMERAL_SALT
+    try:
+        # Even if a .salt file existed, load_data_salt must ignore files and check env/production rules
+        fake_salt = tmp_path / ".salt"
+        fake_salt.write_text("file_salt_should_never_be_used", encoding="utf-8")
+
+        os.environ.pop("GIGWALA_DATA_SALT", None)
+        cfg_mod.IS_PRODUCTION = True
+        with pytest.raises(RuntimeError):
+            cfg_mod.load_data_salt()
+
+        os.environ["GIGWALA_DATA_SALT"] = "CHANGE_ME_SALT_FOR_PSEUDONYMOUS_WORKER_HASHES"
+        with pytest.raises(RuntimeError):
+            cfg_mod.load_data_salt()
+
+        os.environ["GIGWALA_DATA_SALT"] = "valid_production_salt_123456"
+        assert cfg_mod.load_data_salt() == "valid_production_salt_123456"
+    finally:
+        cfg_mod.IS_PRODUCTION = orig_prod
+        cfg_mod._DEV_EPHEMERAL_SALT = orig_eph
+        if orig_salt is not None:
+            os.environ["GIGWALA_DATA_SALT"] = orig_salt
+        else:
+            os.environ.pop("GIGWALA_DATA_SALT", None)
+
+
+def test_drunix_separates_local_audit_digest_and_pdc_hash():
+    _setup_clean_db()
+    payload = {
+        "assessmentId": "GWA-DIGEST-SEP-01",
+        "workerHash": "a" * 64,
+        "featureSetVersion": "layerB/v2.1",
+        "modelVersion": "gigwala-gai/1.0.0",
+        "policyVersion": "policy/v1.1.0",
+        "featureDigest": "b" * 64,
+        "observationStart": "2026-08-01",
+        "observationEnd": "2026-11-01",
+        "requestedLoanPaise": "1000000",
+        "requestedTenureDays": 56,
+        "gaiThousandths": 72500,
+        "affordabilityBand": "C2_ADEQUATE",
+        "capacityBandPerCapita": "C1_STRONG",
+        "evidenceGrade": "E1",
+        "routing": "PROCEED_TO_LENDER_UNDERWRITING",
+        "flags": ["COMPLETE"],
+        "reasonCodes": ["OK"],
+        "createdAt": "2026-11-01T23:59:59+05:30",
+    }
+    res = drunix_mod.anchor_assessment(payload)
+    assert res["status"] == "simulated"
+    assert res["blockHash"] is None
+    assert len(res["localAuditDigest"]) == 64
+
+    pdc_res = drunix_mod.anchor_private_evidence(
+        assessment_id="GWA-DIGEST-SEP-01",
+        worker_hash="a" * 64,
+        evidence_metadata={"evidenceGrade": "E1", "docCount": 2},
+    )
+    assert len(pdc_res["pdcHash"]) == 64
+    row = db_mod.execute_one(
+        "SELECT block_hash, local_audit_digest, pdc_evidence_hash FROM drunix_ledger WHERE assessment_id = ?",
+        ("GWA-DIGEST-SEP-01",),
+    )
+    assert row["block_hash"] == ""
+    assert row["local_audit_digest"] == res["localAuditDigest"]
+    assert row["pdc_evidence_hash"] == pdc_res["pdcHash"]
+
+
+def test_sqlite_migration_idempotent_upsert_verify_and_rollback(tmp_path):
+    import sqlite3
+    from scripts.migrate_sqlite_to_yugabyte import migrate_sqlite_to_yugabyte
+
+    src_path = str(tmp_path / "src.db")
+    dst_path = str(tmp_path / "dst.db")
+
+    orig_db_path = db_mod.DB_PATH
+    try:
+        # Initialize both SQLite schemas cleanly via app schema
+        for p in (src_path, dst_path):
+            db_mod.DB_PATH = p
+            db_mod.init_db()
+
+        db_mod.DB_PATH = src_path
+        _create_user_and_profile("u_mig1", "mig1@x.demo", "worker", "Mig User 1", "wp_mig1", consent=1)
+
+        def _open_dst():
+            raw = sqlite3.connect(dst_path)
+            raw.row_factory = sqlite3.Row
+            return db_mod._ConnectionWrapper(raw, "sqlite")
+
+        # 1. Initial migration
+        dst1 = _open_dst()
+        try:
+            res1 = migrate_sqlite_to_yugabyte(src_path, on_conflict="skip", inject_dst_conn=dst1)
+            assert res1["users"]["source_count"] == 1
+            assert res1["users"]["dest_after"] == 1
+            assert res1["users"]["count_verified"] is True
+            assert res1["worker_profiles"]["verified_records"] == 1
+        finally:
+            dst1.close()
+
+        # 2. Repeat execution with on_conflict='skip' skips duplicates idempotently
+        dst2 = _open_dst()
+        try:
+            res2 = migrate_sqlite_to_yugabyte(src_path, on_conflict="skip", inject_dst_conn=dst2)
+            assert res2["users"]["dest_before"] == 1
+            assert res2["users"]["dest_after"] == 1
+            assert res2["users"]["skipped_duplicates"] == 1
+        finally:
+            dst2.close()
+
+        # 3. Modify source name & run upsert -> destination updated and verified
+        with sqlite3.connect(src_path) as sconn:
+            sconn.execute("UPDATE users SET name = 'Mig User Updated' WHERE id = 'u_mig1'")
+            sconn.commit()
+        dst3 = _open_dst()
+        try:
+            res3 = migrate_sqlite_to_yugabyte(src_path, on_conflict="upsert", inject_dst_conn=dst3)
+            assert res3["users"]["verified_records"] == 1
+            assert res3["users"]["count_verified"] is True
+        finally:
+            dst3.close()
+        with sqlite3.connect(dst_path) as dconn:
+            name_val = dconn.execute("SELECT name FROM users WHERE id = 'u_mig1'").fetchone()[0]
+            assert name_val == "Mig User Updated"
+
+        # 4. Rollback safety when error occurs mid-migration (drop destination worker_profiles table to trigger error)
+        with sqlite3.connect(src_path) as sconn:
+            sconn.execute(
+                "INSERT INTO users (id, email, password_hash, role, name, phone, is_active, created_at) "
+                "VALUES ('u_mig2', 'mig2@x.demo', 'h', 'worker', 'Mig 2', '+9111', 1, '2026-11-01')"
+            )
+            sconn.commit()
+        with sqlite3.connect(dst_path) as dconn:
+            dconn.execute("DROP TABLE worker_profiles")
+            dconn.commit()
+        dst4 = _open_dst()
+        try:
+            with pytest.raises(Exception):
+                migrate_sqlite_to_yugabyte(src_path, on_conflict="skip", inject_dst_conn=dst4)
+        finally:
+            dst4.close()
+        with sqlite3.connect(dst_path) as dconn:
+            cnt = dconn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            assert cnt == 1  # u_mig2 rolled back atomically!
+    finally:
+        db_mod.DB_PATH = orig_db_path
