@@ -28,6 +28,7 @@ const DrunixExplorer: React.FC = () => {
   const { user } = useAuth();
   const navigate = useNavigate();
   const [blocks, setBlocks] = useState<DrunixBlock[]>([]);
+  const [meta, setMeta] = useState<any>({});
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<DrunixBlock | null>(null);
   const [verifyResult, setVerifyResult] = useState<any>(null);
@@ -37,7 +38,10 @@ const DrunixExplorer: React.FC = () => {
   useEffect(() => {
     if (!user) { navigate('/login'); return; }
     api.getDrunixExplorer()
-      .then(d => setBlocks(d.blocks || []))
+      .then(d => {
+        setBlocks(d.blocks || []);
+        setMeta(d);
+      })
       .catch(e => setError(e.message))
       .finally(() => setLoading(false));
   }, [user]);
@@ -62,34 +66,69 @@ const DrunixExplorer: React.FC = () => {
     </div>
   );
 
+  const isRealMode = meta.mode === 'REAL_NETWORK';
+  const dbBackend = meta.database?.backend || 'unknown';
+  const keydbMode = meta.keydb?.mode || 'unknown';
+
   return (
     <div className="min-h-screen bg-slate-900 text-slate-100">
       <Navbar />
       <div className="max-w-7xl mx-auto px-4 py-8">
         <div className="mb-6">
-          <Link to="/admin/dashboard" className="text-sky-400 text-sm hover:underline">← Admin Dashboard</Link>
+          <Link to={user?.role === 'admin' ? '/admin/dashboard' : '/dashboard'} className="text-sky-400 text-sm hover:underline">← Dashboard</Link>
           <h1 className="text-2xl font-bold text-white mt-2">DRUNIX Blockchain Explorer</h1>
-          <p className="text-slate-400 text-sm mt-1">Tamper-evident assessment ledger anchored on Hyperledger Fabric (DRUNIX network).</p>
+          <p className="text-slate-400 text-sm mt-1">
+            Tamper-evident assessment ledger (AssessmentRegistry Go chaincode · hashes & codes only, zero PII on-chain).
+          </p>
         </div>
 
         {error && <div className="bg-red-900/30 border border-red-500/40 rounded-xl p-3 mb-5 text-red-300 text-sm">{error}</div>}
 
-        {/* Architecture note */}
+        {isRealMode && !meta.network_connected && (
+          <div className="bg-red-900/30 border border-red-500/40 rounded-xl p-4 mb-5 text-red-200 text-sm">
+            <strong>⚠️ Fabric Gateway Unavailable:</strong> Configured for <code>REAL_NETWORK</code> ({meta.peer_endpoint || 'endpoint unset'}), but peer connection failed: {meta.drunix_error || 'Unreachable'}. Transactions are NOT marked committed.
+          </div>
+        )}
+
+        {/* Authentic Infrastructure Status Banner */}
         <div className="bg-violet-900/20 border border-violet-500/30 rounded-2xl p-5 mb-6">
           <div className="flex items-start gap-3">
             <span className="text-2xl">🔗</span>
-            <div>
-              <h3 className="font-semibold text-violet-300">How DRUNIX Works</h3>
+            <div className="flex-1">
+              <h3 className="font-semibold text-violet-300">Live Infrastructure & Ledger Telemetry</h3>
               <p className="text-slate-400 text-sm mt-1">
-                Every GigWala assessment is hashed (SHA-256 feature digest) and submitted as a chaincode transaction to the
-                <span className="text-violet-300 font-medium"> DRUNIX AssessmentRegistry</span> smart contract.
-                Each block stores the worker hash (anonymised), capacity band, evidence grade, routing decision, and a link to the previous block hash —
-                creating an auditable, immutable chain. No PII is stored on-chain.
+                Every assessment generates a canonical SHA-256 feature digest validated against <code>assessment_registry.go</code> rules.
+                Raw bank statements and sensitive identity tokens remain off-chain in KeyDB transient storage (TTL-expiring) and durable application DB.
               </p>
-              <div className="flex gap-3 mt-2 flex-wrap">
-                <span className="text-xs px-2 py-1 bg-violet-500/20 text-violet-300 rounded-full">Channel: gigwala-channel</span>
-                <span className="text-xs px-2 py-1 bg-violet-500/20 text-violet-300 rounded-full">MSP: GigWalaMSP</span>
-                <span className="text-xs px-2 py-1 bg-sky-500/20 text-sky-300 rounded-full">Mode: Simulated (Hackathon PoC)</span>
+              <div className="flex gap-2 mt-3 flex-wrap">
+                <span className="text-xs px-2.5 py-1 bg-violet-500/20 text-violet-300 rounded-full">
+                  Channel: {meta.channel || 'gigwala-channel'}
+                </span>
+                <span className="text-xs px-2.5 py-1 bg-violet-500/20 text-violet-300 rounded-full">
+                  Chaincode: {meta.chaincode || 'assessment-registry'}
+                </span>
+                <span className={`text-xs px-2.5 py-1 rounded-full ${
+                  isRealMode
+                    ? (meta.network_connected ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300')
+                    : 'bg-sky-500/20 text-sky-300'
+                }`}>
+                  DRUNIX Mode: {isRealMode ? (meta.network_connected ? 'REAL_NETWORK (Connected)' : 'REAL_NETWORK (Disconnected)') : 'SIMULATION (Local Dev)'}
+                </span>
+                {meta.peer_endpoint && (
+                  <span className="text-xs px-2.5 py-1 bg-slate-700 text-slate-300 rounded-full font-mono">
+                    Peer: {meta.peer_endpoint}
+                  </span>
+                )}
+                <span className={`text-xs px-2.5 py-1 rounded-full ${
+                  dbBackend === 'yugabyte' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+                }`}>
+                  DB: {dbBackend === 'yugabyte' ? `YugabyteDB (${meta.database?.host}:${meta.database?.port})` : 'SQLite (Local Dev Only)'}
+                </span>
+                <span className={`text-xs px-2.5 py-1 rounded-full ${
+                  keydbMode === 'keydb' && meta.keydb?.healthy ? 'bg-emerald-500/20 text-emerald-300' : 'bg-amber-500/20 text-amber-300'
+                }`}>
+                  KeyDB: {keydbMode === 'keydb' ? (meta.keydb?.healthy ? `Connected (${meta.keydb?.host}:${meta.keydb?.port})` : 'Disconnected') : 'In-Memory TTL (Dev)'}
+                </span>
               </div>
             </div>
           </div>
@@ -99,14 +138,14 @@ const DrunixExplorer: React.FC = () => {
           {/* Block list */}
           <div className="lg:col-span-2 bg-slate-800 rounded-2xl border border-slate-700 overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-700 flex items-center justify-between">
-              <h2 className="font-semibold text-white">Assessment Blocks ({blocks.length})</h2>
+              <h2 className="font-semibold text-white">Assessment Ledger Entries ({blocks.length})</h2>
               <span className="text-xs text-slate-500">Latest first</span>
             </div>
             {blocks.length === 0 ? (
-              <div className="p-10 text-center text-slate-400">No blocks yet. Run an assessment to populate the ledger.</div>
+              <div className="p-10 text-center text-slate-400">No ledger entries yet. Run an assessment to anchor its digest.</div>
             ) : (
               <div className="divide-y divide-slate-700/50 max-h-[65vh] overflow-y-auto">
-                {[...blocks].reverse().map((block, idx) => (
+                {blocks.map((block) => (
                   <div key={block.id}
                     onClick={() => verify(block)}
                     className={`p-5 cursor-pointer hover:bg-slate-700/50 transition ${selected?.id === block.id ? 'bg-slate-700/70 border-l-2 border-violet-500' : ''}`}>
@@ -114,6 +153,7 @@ const DrunixExplorer: React.FC = () => {
                       <div className="flex items-center gap-2">
                         <span className="text-slate-500 text-xs font-mono">#{block.block_number}</span>
                         <span className={`text-xs px-2 py-0.5 rounded-full ${statusColor[block.status] || 'bg-slate-700 text-slate-400'}`}>{block.status}</span>
+                        <span className="text-[11px] text-slate-400 font-mono">{block.network_mode || (block.status === 'committed' ? 'REAL_NETWORK' : 'SIMULATION')}</span>
                       </div>
                       <span className="text-slate-500 text-xs">{new Date(block.timestamp).toLocaleString('en-IN')}</span>
                     </div>
@@ -125,7 +165,7 @@ const DrunixExplorer: React.FC = () => {
                       <div>
                         <p className="text-slate-500">Band</p>
                         <p className={`font-semibold ${bandColor[block.affordability_band] || 'text-slate-300'}`}>
-                          {block.affordability_band?.replace('_', ' ').replace('_', ' ') || '—'}
+                          {block.affordability_band?.replace(/_/g, ' ') || '—'}
                         </p>
                       </div>
                       <div>
@@ -133,19 +173,14 @@ const DrunixExplorer: React.FC = () => {
                         <p className="text-white font-semibold">{block.evidence_grade || '—'}</p>
                       </div>
                       <div>
-                        <p className="text-slate-500">Routing</p>
-                        <p className="text-slate-300">{block.routing || '—'}</p>
+                        <p className="text-slate-500">MSP</p>
+                        <p className="text-slate-300">{block.assessor_msp || '—'}</p>
                       </div>
                     </div>
                     <div className="mt-2">
-                      <p className="text-slate-500 text-xs">TX: <span className="font-mono text-slate-400">{truncate(block.tx_id, 20)}</span></p>
-                      {idx < blocks.length - 1 && (
-                        <div className="mt-1 flex items-center gap-1">
-                          <span className="text-slate-600 text-xs font-mono">prev:</span>
-                          <span className="text-slate-500 text-xs font-mono">{truncate(block.prev_block_hash, 16)}</span>
-                          <span className="text-slate-600 text-xs">→</span>
-                          <span className="text-violet-400 text-xs font-mono">{truncate(block.block_hash, 16)}</span>
-                        </div>
+                      <p className="text-slate-500 text-xs">TX: <span className="font-mono text-slate-400">{truncate(block.tx_id, 24)}</span></p>
+                      {block.error_message && (
+                        <p className="text-red-400 text-xs mt-1">Error: {block.error_message}</p>
                       )}
                     </div>
                   </div>
@@ -160,7 +195,7 @@ const DrunixExplorer: React.FC = () => {
               <h2 className="font-semibold text-white">Digest Verification</h2>
             </div>
             {!selected ? (
-              <div className="p-8 text-center text-slate-400 text-sm">Click a block to verify its SHA-256 digest.</div>
+              <div className="p-8 text-center text-slate-400 text-sm">Click an entry to verify its SHA-256 digest.</div>
             ) : (
               <div className="p-5 space-y-4">
                 <div className="bg-slate-700/50 rounded-xl p-4">
@@ -188,26 +223,20 @@ const DrunixExplorer: React.FC = () => {
                     <div className="flex items-center gap-2 mb-2">
                       <span>{verifyResult.verified ? '✅' : '❌'}</span>
                       <span className={`font-semibold text-sm ${verifyResult.verified ? 'text-emerald-300' : 'text-red-300'}`}>
-                        {verifyResult.verified ? 'Digest Verified' : 'Verification Failed'}
+                        {verifyResult.verified ? `Digest Verified (${verifyResult.source})` : 'Verification Failed'}
                       </span>
                     </div>
                     {verifyResult.stored_digest && (
-                      <p className="text-xs text-slate-400 mt-1">Stored: <span className="font-mono text-slate-300">{truncate(verifyResult.stored_digest, 20)}</span></p>
+                      <p className="text-xs text-slate-400 mt-1">Anchored: <span className="font-mono text-slate-300">{truncate(verifyResult.stored_digest, 20)}</span></p>
                     )}
                     {verifyResult.computed_digest && (
-                      <p className="text-xs text-slate-400">Computed: <span className="font-mono text-slate-300">{truncate(verifyResult.computed_digest, 20)}</span></p>
+                      <p className="text-xs text-slate-400">Off-chain: <span className="font-mono text-slate-300">{truncate(verifyResult.computed_digest, 20)}</span></p>
                     )}
-                    {verifyResult.error && <p className="text-red-400 text-xs mt-1">{verifyResult.error}</p>}
-                    {verifyResult.message && <p className="text-slate-400 text-xs mt-1">{verifyResult.message}</p>}
+                    {(verifyResult.error || verifyResult.reason) && (
+                      <p className="text-red-400 text-xs mt-1">{verifyResult.error || verifyResult.reason}</p>
+                    )}
                   </div>
                 )}
-
-                <div className="p-3 bg-slate-700/30 rounded-xl">
-                  <p className="text-xs text-slate-500">
-                    The feature digest is recomputed from the stored 63 assessment features and compared against the value anchored on DRUNIX.
-                    A mismatch indicates post-hoc tampering.
-                  </p>
-                </div>
               </div>
             )}
           </div>

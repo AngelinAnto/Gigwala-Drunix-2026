@@ -16,7 +16,7 @@ export const Register: React.FC = () => {
   const [vehicle, setVehicle] = useState('Electric Two-Wheeler');
   const [yearsInGig, setYearsInGig] = useState('2.0');
   const [monthlyTarget, setMonthlyTarget] = useState('30000');
-  const [consent, setConsent] = useState(true);
+  const [consent, setConsent] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -54,6 +54,8 @@ export const Register: React.FC = () => {
         vehicle_type: vehicle,
         years_in_gig: parseFloat(yearsInGig),
         monthly_target: parseFloat(monthlyTarget),
+        consent_accepted: consent,
+        consent_version: 'DPDP-2023-v1',
       });
 
       // Auto login after registration

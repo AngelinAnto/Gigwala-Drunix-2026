@@ -232,9 +232,12 @@ const LenderRepayments: React.FC = () => {
       {modal && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
           <div className="bg-slate-800 rounded-2xl border border-slate-700 w-full max-w-md p-6">
-            <h3 className="font-bold text-white text-lg mb-1">Confirm Payment Received</h3>
-            <p className="text-slate-400 text-sm mb-4">
+            <h3 className="font-bold text-white text-lg mb-1">Confirm External Payment Received</h3>
+            <p className="text-slate-400 text-sm mb-2">
               Instalment #{modal.instalmentNum} · <span className="text-white font-semibold">₹{modal.amount.toLocaleString('en-IN')}</span> · {modal.workerName}
+            </p>
+            <p className="text-amber-300/90 text-xs bg-amber-900/20 border border-amber-500/20 rounded-lg p-2 mb-4">
+              ℹ️ Recorded as lender-attested external confirmation (distinct from independent bank/UPI API feeds).
             </p>
             <div className="space-y-3">
               <div>

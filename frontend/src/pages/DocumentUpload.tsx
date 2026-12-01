@@ -80,7 +80,10 @@ export const DocumentUpload: React.FC = () => {
           <strong>1. Bank Statement:</strong> Proves money arrived and tracks essential outflows. However, banks do not attest who sent the money, so bank lines alone are classified as <em>PROBABLE</em> income (Evidence Grade E4).
         </p>
         <p className="leading-relaxed">
-          <strong>2. Platform Payout Slips:</strong> Provide independent attestation from Swiggy, Zomato, Uber, etc., with official settlement reference IDs. This promotes earnings to <em>INDEPENDENTLY_VERIFIED</em> (Evidence Grade E1/E2).
+          <strong>2. Platform Payout Slips:</strong> Must match uploaded bank statement credits by bank reference (primary) or unique date/amount (supporting). Unmatched, duplicate, or conflicting records are flagged and never silently marked verified.
+        </p>
+        <p className="leading-relaxed text-slate-500">
+          Note: GigWala currently verifies uploaded user-authorized documents (no direct bank or UPI PSP API claims are made).
         </p>
         <p className="leading-relaxed font-mono text-[11px] bg-white p-2 rounded-lg border border-sky-100 text-sky-900">
           Mathematical invariant: Opening Balance + Total Credits − Total Debits == Closing Balance (within ₹1.00 tolerance)
@@ -242,8 +245,18 @@ export const DocumentUpload: React.FC = () => {
                           </span>
                         )
                       ) : (
-                        <span className="text-blue-700 bg-blue-50 px-2 py-0.5 rounded text-[11px] font-bold">
-                          Attested Payout
+                        <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                          d.status === 'verified'
+                            ? 'text-emerald-700 bg-emerald-50'
+                            : d.status === 'unmatched' || d.status === 'duplicate' || d.status === 'conflicting'
+                            ? 'text-amber-700 bg-amber-50'
+                            : 'text-blue-700 bg-blue-50'
+                        }`}>
+                          {d.details?.matched_settlements
+                            ? `${d.details.matched_settlements} Matched`
+                            : d.unmatched_count
+                            ? `${d.unmatched_count} Unmatched`
+                            : 'Parsed Payout'}
                         </span>
                       )}
                     </td>

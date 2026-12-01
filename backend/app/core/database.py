@@ -1,303 +1,324 @@
 """
-GigWala Database Manager
-Robust SQLite database implementation with WAL mode, parameterized queries,
-dictionary rows, ACID transactions, and comprehensive schema for all entities.
-Compatible with YugabyteDB / PostgreSQL schema models.
+GigWala Database Abstraction & Migration Layer
+Supports:
+1. YugabyteDB YSQL (PostgreSQL-compatible distributed SQL via psycopg2 ThreadedConnectionPool)
+2. SQLite (explicitly labelled local development/testing mode ONLY)
+
+Never silently falls back to SQLite when DB_BACKEND=yugabyte.
 """
 
 import os
-import sqlite3
+import sys
 import json
+import time
+import uuid
+import sqlite3
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.core.config import DB_BACKEND, YB_CONFIG
 
 logger = logging.getLogger("gigwala.database")
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "gigwala.db")
+MIGRATIONS_DIR = BACKEND_DIR / "migrations"
+DB_PATH = os.environ.get("SQLITE_DB_PATH") or str(BACKEND_DIR / "gigwala.db")
+if not os.path.isabs(DB_PATH):
+    DB_PATH = str(BACKEND_DIR / DB_PATH)
+
+JSON_FIELDS = {
+    "platforms",
+    "flags",
+    "reason_codes",
+    "repayment_recommendation",
+    "reconciliation_details",
+    "details",
+    "raw_payload_json",
+    "provenance_json",
+}
+
+_yb_pool = None
 
 
-def get_db_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
+class DatabaseUnavailableError(RuntimeError):
+    """Raised when configured YugabyteDB cannot be reached."""
+
+
+def get_db_backend() -> str:
+    return os.environ.get("DB_BACKEND", DB_BACKEND).strip().lower()
+
+
+def _get_yb_pool():
+    global _yb_pool
+    if _yb_pool is not None:
+        return _yb_pool
+    try:
+        import psycopg2  # noqa: F401
+        from psycopg2.pool import ThreadedConnectionPool
+    except ImportError as exc:
+        raise DatabaseUnavailableError(
+            "psycopg2-binary is required for DB_BACKEND=yugabyte"
+        ) from exc
+
+    host = os.environ.get("YB_HOST", YB_CONFIG["host"])
+    port = int(os.environ.get("YB_PORT", str(YB_CONFIG["port"])))
+    try:
+        _yb_pool = ThreadedConnectionPool(
+            minconn=YB_CONFIG["minconn"],
+            maxconn=YB_CONFIG["maxconn"],
+            host=host,
+            port=port,
+            user=os.environ.get("YB_USER", YB_CONFIG["user"]),
+            password=os.environ.get("YB_PASSWORD", YB_CONFIG["password"]),
+            dbname=os.environ.get("YB_DATABASE", YB_CONFIG["database"]),
+            sslmode=os.environ.get("YB_SSLMODE", YB_CONFIG["sslmode"]),
+            connect_timeout=5,
+        )
+        return _yb_pool
+    except Exception as exc:
+        raise DatabaseUnavailableError(
+            f"Failed to connect to YugabyteDB at {host}:{port}: {exc}"
+        ) from exc
+
+
+def reset_yb_pool() -> None:
+    global _yb_pool
+    if _yb_pool is not None:
+        try:
+            _yb_pool.closeall()
+        except Exception:
+            pass
+        _yb_pool = None
+
+
+def _convert_qmark_to_pyformat(sql: str) -> str:
+    """Convert SQLite `?` positional placeholders to PostgreSQL `%s` safely outside single-quoted literals."""
+    out: List[str] = []
+    in_single_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_single_quote and i + 1 < n and sql[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            in_single_quote = not in_single_quote
+        elif ch == "?" and not in_single_quote:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class _CursorWrapper:
+    """Normalizes sqlite3.Cursor and psycopg2 cursor interfaces."""
+
+    def __init__(self, raw_cursor, backend: str):
+        self._cur = raw_cursor
+        self._backend = backend
+
+    def execute(self, sql: str, params: Tuple = ()):
+        if self._backend == "yugabyte":
+            sql = _convert_qmark_to_pyformat(sql)
+        return self._cur.execute(sql, params)
+
+    def fetchone(self):
+        row = self._cur.fetchone()
+        if row is None:
+            return None
+        if self._backend == "yugabyte":
+            cols = [desc[0] for desc in self._cur.description]
+            return dict(zip(cols, row))
+        return row
+
+    def fetchall(self):
+        rows = self._cur.fetchall()
+        if self._backend == "yugabyte":
+            cols = [desc[0] for desc in self._cur.description]
+            return [dict(zip(cols, r)) for r in rows]
+        return rows
+
+    @property
+    def rowcount(self) -> int:
+        return self._cur.rowcount
+
+
+class _ConnectionWrapper:
+    """Unified DB connection wrapper with transaction management and pool return."""
+
+    def __init__(self, raw_conn, backend: str, pool=None):
+        self._conn = raw_conn
+        self._backend = backend
+        self._pool = pool
+        self._closed = False
+
+    def cursor(self) -> _CursorWrapper:
+        return _CursorWrapper(self._conn.cursor(), self._backend)
+
+    def execute(self, sql: str, params: Tuple = ()):
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._pool is not None:
+            self._pool.putconn(self._conn)
+        else:
+            self._conn.close()
+
+
+def get_db_connection() -> _ConnectionWrapper:
+    backend = get_db_backend()
+    if backend == "yugabyte":
+        pool = _get_yb_pool()
+        conn = pool.getconn()
+        return _ConnectionWrapper(conn, "yugabyte", pool=pool)
+    if backend == "sqlite":
+        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return _ConnectionWrapper(conn, "sqlite")
+    raise RuntimeError(f"Unsupported DB_BACKEND: {backend}")
+
+
+@contextmanager
+def transaction():
+    """ACID transaction context manager with automatic commit/rollback."""
+    conn = get_db_connection()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def _split_sql_statements(script: str) -> List[str]:
+    """Split a SQL migration script into individual statements."""
+    statements: List[str] = []
+    buf: List[str] = []
+    in_sq = False
+    for line in script.splitlines():
+        stripped = line.strip()
+        if not in_sq and (not stripped or stripped.startswith("--")):
+            continue
+        for ch in line:
+            if ch == "'":
+                in_sq = not in_sq
+            buf.append(ch)
+            if ch == ";" and not in_sq:
+                stmt = "".join(buf).strip().rstrip(";").strip()
+                if stmt:
+                    statements.append(stmt)
+                buf = []
+        buf.append("\n")
+    tail = "".join(buf).strip().rstrip(";").strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _ensure_extra_columns(conn: _ConnectionWrapper) -> None:
+    """Safely add newly introduced columns on pre-existing databases."""
+    backend = get_db_backend()
+    alterations = [
+        ("worker_profiles", "consent_version", "TEXT DEFAULT 'DPDP-2023-v1'"),
+        ("uploaded_documents", "reconciliation_status", "TEXT DEFAULT 'pending'"),
+        ("uploaded_documents", "duplicate_count", "INTEGER DEFAULT 0"),
+        ("uploaded_documents", "unmatched_count", "INTEGER DEFAULT 0"),
+        ("uploaded_documents", "conflicting_count", "INTEGER DEFAULT 0"),
+        ("uploaded_documents", "keydb_transient_key", "TEXT"),
+        ("drunix_ledger", "network_mode", "TEXT DEFAULT 'SIMULATION'"),
+        ("drunix_ledger", "gateway_endpoint", "TEXT"),
+        ("drunix_ledger", "error_message", "TEXT"),
+    ]
+    cur = conn.cursor()
+    for table, col, col_def in alterations:
+        if backend == "sqlite":
+            cur.execute(f"PRAGMA table_info({table})")
+            cols = {dict(r)["name"] for r in cur.fetchall()}
+            if col not in cols:
+                cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+        else:
+            cur.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {col_def}")
+
+
+def run_migrations() -> List[str]:
+    """Run pending SQL migrations in backend/migrations/."""
+    backend = get_db_backend()
+    applied_now: List[str] = []
+
+    with transaction() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        cur.execute("SELECT version FROM schema_migrations")
+        existing = {dict(r)["version"] if backend == "sqlite" else r["version"] for r in cur.fetchall()}
+
+        migration_files = sorted(MIGRATIONS_DIR.glob("*.sql"))
+        for mf in migration_files:
+            version = mf.name
+            if version in existing:
+                continue
+            sql_text = mf.read_text(encoding="utf-8")
+            for stmt in _split_sql_statements(sql_text):
+                cur.execute(stmt)
+            now = datetime.now(timezone.utc).isoformat()
+            cur.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                (version, now),
+            )
+            applied_now.append(version)
+
+        _ensure_extra_columns(conn)
+
+    if applied_now:
+        logger.info("Applied %d migration(s) on %s: %s", len(applied_now), backend, applied_now)
+    return applied_now
 
 
 def init_db() -> None:
-    """Initialize database tables and indexes."""
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
-    cursor.executescript("""
-    -- Users table
-    CREATE TABLE IF NOT EXISTS users (
-        id TEXT PRIMARY KEY,
-        email TEXT UNIQUE NOT NULL,
-        password_hash TEXT NOT NULL,
-        role TEXT NOT NULL CHECK(role IN ('worker', 'lender', 'admin')),
-        name TEXT NOT NULL,
-        phone TEXT,
-        is_active INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL
-    );
-
-    -- Worker profiles table
-    CREATE TABLE IF NOT EXISTS worker_profiles (
-        id TEXT PRIMARY KEY,
-        user_id TEXT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        full_name TEXT NOT NULL,
-        phone TEXT,
-        city TEXT,
-        platforms TEXT NOT NULL DEFAULT '[]', -- JSON array
-        primary_platform TEXT NOT NULL DEFAULT 'Swiggy',
-        vehicle_type TEXT DEFAULT 'Two-Wheeler (Motorcycle)',
-        years_in_gig REAL DEFAULT 1.5,
-        monthly_target_earnings REAL DEFAULT 25000.0,
-        consent_given INTEGER NOT NULL DEFAULT 0,
-        consent_timestamp TEXT,
-        dpdp_consent_scope TEXT DEFAULT 'INCOME_ASSESSMENT_AND_REPAYMENT_ONLY',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    );
-
-    -- Lender profiles table
-    CREATE TABLE IF NOT EXISTS lender_profiles (
-        id TEXT PRIMARY KEY,
-        user_id TEXT UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        institution_name TEXT NOT NULL,
-        institution_type TEXT NOT NULL DEFAULT 'Bank', -- Bank, NBFC, Fintech Partner
-        license_number TEXT,
-        contact_email TEXT,
-        min_loan_amount REAL DEFAULT 2000.0,
-        max_loan_amount REAL DEFAULT 100000.0,
-        created_at TEXT NOT NULL
-    );
-
-    -- Uploaded documents
-    CREATE TABLE IF NOT EXISTS uploaded_documents (
-        id TEXT PRIMARY KEY,
-        worker_id TEXT NOT NULL REFERENCES worker_profiles(id) ON DELETE CASCADE,
-        document_type TEXT NOT NULL, -- bank_statement, platform_payout, identity, other
-        platform_name TEXT,
-        filename TEXT NOT NULL,
-        file_path TEXT NOT NULL,
-        file_size INTEGER NOT NULL,
-        mime_type TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'uploaded', -- uploaded, processing, verified, partially_verified, unverified, reconciliation_failed, manual_review_required
-        opening_balance REAL DEFAULT 0.0,
-        closing_balance REAL DEFAULT 0.0,
-        calculated_closing REAL DEFAULT 0.0,
-        reconciliation_gap REAL DEFAULT 0.0,
-        total_credits REAL DEFAULT 0.0,
-        total_debits REAL DEFAULT 0.0,
-        verified_share REAL DEFAULT 0.0,
-        reconciliation_details TEXT DEFAULT '{}',
-        created_at TEXT NOT NULL
-    );
-
-    -- Assessments table
-    CREATE TABLE IF NOT EXISTS assessments (
-        id TEXT PRIMARY KEY,
-        worker_id TEXT NOT NULL REFERENCES worker_profiles(id) ON DELETE CASCADE,
-        gai REAL,
-        earnings_pillar REAL,
-        regularity_pillar REAL,
-        stability_pillar REAL,
-        commitment_pillar REAL,
-        capacity_band TEXT NOT NULL,
-        capacity_band_per_capita TEXT,
-        evidence_grade TEXT NOT NULL,
-        routing TEXT NOT NULL,
-        requested_loan_inr REAL,
-        requested_tenure_days INTEGER,
-        conservative_monthly_income REAL,
-        essential_outflow REAL,
-        disposable_income REAL,
-        buffer_reserve REAL,
-        max_sustainable_instalment REAL,
-        coverage_ratio REAL,
-        is_sensitive_to_household INTEGER NOT NULL DEFAULT 0,
-        flags TEXT DEFAULT '[]',
-        reason_codes TEXT DEFAULT '[]',
-        repayment_recommendation TEXT DEFAULT '{}',
-        feature_digest TEXT NOT NULL,
-        worker_hash TEXT NOT NULL,
-        canonical_json TEXT NOT NULL,
-        report_pdf_path TEXT,
-        why_pdf_path TEXT,
-        drunix_status TEXT NOT NULL DEFAULT 'simulated',
-        drunix_tx_id TEXT,
-        drunix_block_height INTEGER,
-        created_at TEXT NOT NULL
-    );
-
-    -- Loan applications
-    CREATE TABLE IF NOT EXISTS loan_applications (
-        id TEXT PRIMARY KEY,
-        worker_id TEXT NOT NULL REFERENCES worker_profiles(id) ON DELETE CASCADE,
-        assessment_id TEXT REFERENCES assessments(id),
-        requested_amount REAL NOT NULL,
-        requested_tenure_days INTEGER NOT NULL,
-        purpose TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'submitted', -- draft, submitted, under_review, additional_info_required, approved, rejected, disbursement_pending, active, completed, cancelled
-        assigned_lender_id TEXT REFERENCES lender_profiles(id),
-        lender_notes TEXT,
-        decision_reason TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-    );
-
-    -- Loans table
-    CREATE TABLE IF NOT EXISTS loans (
-        id TEXT PRIMARY KEY,
-        application_id TEXT UNIQUE NOT NULL REFERENCES loan_applications(id),
-        worker_id TEXT NOT NULL REFERENCES worker_profiles(id),
-        lender_id TEXT NOT NULL REFERENCES lender_profiles(id),
-        principal_amount REAL NOT NULL,
-        interest_rate_apr REAL NOT NULL,
-        tenure_days INTEGER NOT NULL,
-        repayment_frequency TEXT NOT NULL DEFAULT 'weekly', -- weekly, monthly
-        total_instalments INTEGER NOT NULL,
-        instalment_amount REAL NOT NULL,
-        total_repayable REAL NOT NULL,
-        outstanding_balance REAL NOT NULL,
-        total_paid REAL NOT NULL DEFAULT 0.0,
-        status TEXT NOT NULL DEFAULT 'active', -- active, closed, defaulted
-        disbursed_at TEXT NOT NULL,
-        external_disbursement_ref TEXT NOT NULL,
-        next_due_date TEXT,
-        created_at TEXT NOT NULL
-    );
-
-    -- Repayment schedules
-    CREATE TABLE IF NOT EXISTS repayment_schedules (
-        id TEXT PRIMARY KEY,
-        loan_id TEXT NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
-        version INTEGER NOT NULL DEFAULT 1,
-        status TEXT NOT NULL DEFAULT 'active', -- active, proposed, superseded, rejected
-        created_by_role TEXT NOT NULL DEFAULT 'lender',
-        reason TEXT,
-        proposed_at TEXT,
-        decided_at TEXT,
-        decided_by_user_id TEXT REFERENCES users(id),
-        created_at TEXT NOT NULL
-    );
-
-    -- Repayment instalments
-    CREATE TABLE IF NOT EXISTS repayment_instalments (
-        id TEXT PRIMARY KEY,
-        schedule_id TEXT NOT NULL REFERENCES repayment_schedules(id) ON DELETE CASCADE,
-        loan_id TEXT NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
-        instalment_number INTEGER NOT NULL,
-        due_date TEXT NOT NULL,
-        amount REAL NOT NULL,
-        principal_component REAL NOT NULL,
-        interest_component REAL NOT NULL,
-        status TEXT NOT NULL DEFAULT 'pending', -- pending, paid, overdue, partially_paid
-        paid_amount REAL NOT NULL DEFAULT 0.0,
-        paid_at TEXT,
-        external_txn_ref TEXT,
-        lender_confirmed_by_id TEXT REFERENCES users(id),
-        lender_notes TEXT,
-        created_at TEXT NOT NULL
-    );
-
-    -- Schedule revision proposals
-    CREATE TABLE IF NOT EXISTS schedule_revision_proposals (
-        id TEXT PRIMARY KEY,
-        loan_id TEXT NOT NULL REFERENCES loans(id) ON DELETE CASCADE,
-        trigger_instalment_id TEXT REFERENCES repayment_instalments(id),
-        overdue_amount REAL NOT NULL,
-        reason TEXT NOT NULL,
-        proposed_extension_weeks INTEGER NOT NULL,
-        new_instalment_amount REAL NOT NULL,
-        new_total_instalments INTEGER NOT NULL,
-        status TEXT NOT NULL DEFAULT 'pending_lender_approval', -- pending_lender_approval, approved, rejected
-        lender_decision_notes TEXT,
-        created_at TEXT NOT NULL,
-        resolved_at TEXT
-    );
-
-    -- DRUNIX blockchain ledger
-    CREATE TABLE IF NOT EXISTS drunix_ledger (
-        id TEXT PRIMARY KEY,
-        assessment_id TEXT NOT NULL,
-        worker_hash TEXT NOT NULL,
-        feature_digest TEXT NOT NULL,
-        tx_id TEXT UNIQUE NOT NULL,
-        block_number INTEGER NOT NULL,
-        prev_block_hash TEXT NOT NULL,
-        block_hash TEXT NOT NULL,
-        channel TEXT NOT NULL DEFAULT 'gigwala-channel',
-        assessor_msp TEXT NOT NULL DEFAULT 'GigWalaAssessorMSP',
-        affordability_band TEXT NOT NULL,
-        evidence_grade TEXT NOT NULL,
-        routing TEXT NOT NULL,
-        decision_ref TEXT,
-        decided_by_msp TEXT,
-        decided_at TEXT,
-        status TEXT NOT NULL DEFAULT 'simulated', -- simulated, committed, pending, failed
-        raw_payload_json TEXT NOT NULL,
-        timestamp TEXT NOT NULL
-    );
-
-    -- Notifications table
-    CREATE TABLE IF NOT EXISTS notifications (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        title TEXT NOT NULL,
-        message TEXT NOT NULL,
-        type TEXT NOT NULL DEFAULT 'info', -- info, warning, success, urgent
-        is_read INTEGER NOT NULL DEFAULT 0,
-        link TEXT,
-        created_at TEXT NOT NULL
-    );
-
-    -- Audit logs
-    CREATE TABLE IF NOT EXISTS audit_logs (
-        id TEXT PRIMARY KEY,
-        user_id TEXT REFERENCES users(id),
-        role TEXT,
-        action TEXT NOT NULL,
-        entity_type TEXT NOT NULL,
-        entity_id TEXT NOT NULL,
-        details TEXT DEFAULT '{}',
-        ip_address TEXT DEFAULT '127.0.0.1',
-        created_at TEXT NOT NULL
-    );
-
-    -- Performance indexes
-    CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
-    CREATE INDEX IF NOT EXISTS idx_worker_user ON worker_profiles(user_id);
-    CREATE INDEX IF NOT EXISTS idx_lender_user ON lender_profiles(user_id);
-    CREATE INDEX IF NOT EXISTS idx_docs_worker ON uploaded_documents(worker_id);
-    CREATE INDEX IF NOT EXISTS idx_assessments_worker ON assessments(worker_id);
-    CREATE INDEX IF NOT EXISTS idx_assessments_hash ON assessments(worker_hash);
-    CREATE INDEX IF NOT EXISTS idx_apps_worker ON loan_applications(worker_id);
-    CREATE INDEX IF NOT EXISTS idx_apps_status ON loan_applications(status);
-    CREATE INDEX IF NOT EXISTS idx_loans_worker ON loans(worker_id);
-    CREATE INDEX IF NOT EXISTS idx_loans_lender ON loans(lender_id);
-    CREATE INDEX IF NOT EXISTS idx_instalments_loan ON repayment_instalments(loan_id);
-    CREATE INDEX IF NOT EXISTS idx_instalments_due ON repayment_instalments(due_date);
-    CREATE INDEX IF NOT EXISTS idx_drunix_tx ON drunix_ledger(tx_id);
-    CREATE INDEX IF NOT EXISTS idx_notifs_user ON notifications(user_id, is_read);
-    CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_logs(created_at);
-    """)
-
-    conn.commit()
-    conn.close()
-    logger.info("Database schema initialized successfully at %s", DB_PATH)
+    """Initialize database schema via SQL migrations."""
+    run_migrations()
 
 
-def row_to_dict(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
+def row_to_dict(row: Optional[Any]) -> Optional[Dict[str, Any]]:
     if row is None:
         return None
     d = dict(row)
-    # Parse json fields automatically if present
-    for k in ["platforms", "flags", "reason_codes", "repayment_recommendation", "reconciliation_details", "details", "raw_payload_json"]:
+    for k in JSON_FIELDS:
         if k in d and isinstance(d[k], str):
             try:
                 d[k] = json.loads(d[k])
@@ -306,7 +327,7 @@ def row_to_dict(row: Optional[sqlite3.Row]) -> Optional[Dict[str, Any]]:
     return d
 
 
-def rows_to_list(rows: List[sqlite3.Row]) -> List[Dict[str, Any]]:
+def rows_to_list(rows: List[Any]) -> List[Dict[str, Any]]:
     return [row_to_dict(r) for r in rows if r is not None]  # type: ignore
 
 
@@ -333,49 +354,80 @@ def execute_one(query: str, params: Tuple = ()) -> Optional[Dict[str, Any]]:
 
 
 def execute_update(query: str, params: Tuple = ()) -> int:
-    conn = get_db_connection()
-    try:
+    with transaction() as conn:
         cursor = conn.cursor()
         cursor.execute(query, params)
-        conn.commit()
         return cursor.rowcount
-    finally:
-        conn.close()
 
 
-def record_audit(action: str, entity_type: str, entity_id: str, details: Dict[str, Any], user_id: Optional[str] = None, role: Optional[str] = None) -> None:
+def record_audit(
+    action: str,
+    entity_type: str,
+    entity_id: str,
+    details: Dict[str, Any],
+    user_id: Optional[str] = None,
+    role: Optional[str] = None,
+    ip_address: str = "127.0.0.1",
+) -> None:
+    """Record non-PII audit event."""
     now = datetime.now(timezone.utc).isoformat()
-    audit_id = f"aud_{int(datetime.now().timestamp() * 1000)}"
-    conn = get_db_connection()
+    audit_id = f"aud_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+    forbidden_keys = {"password", "password_hash", "token", "account_number", "pan", "aadhaar", "raw_transactions", "narration"}
+    safe_details = {k: v for k, v in (details or {}).items() if k.lower() not in forbidden_keys}
     try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO audit_logs (id, user_id, role, action, entity_type, entity_id, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (audit_id, user_id, role, action, entity_type, entity_id, json.dumps(details), now)
-        )
-        conn.commit()
+        with transaction() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO audit_logs (id, user_id, role, action, entity_type, entity_id, details, ip_address, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (audit_id, user_id, role, action, entity_type, entity_id, json.dumps(safe_details), ip_address, now),
+            )
     except Exception as e:
         logger.error("Failed to record audit log: %s", e)
-    finally:
-        conn.close()
 
 
-def create_notification(user_id: str, title: str, message: str, notif_type: str = "info", link: Optional[str] = None) -> str:
+def create_notification(
+    user_id: str,
+    title: str,
+    message: str,
+    notif_type: str = "info",
+    link: Optional[str] = None,
+) -> str:
     now = datetime.now(timezone.utc).isoformat()
-    notif_id = f"notif_{int(datetime.now().timestamp() * 1000)}"
-    conn = get_db_connection()
-    try:
+    notif_id = f"notif_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+    with transaction() as conn:
         cursor = conn.cursor()
         cursor.execute(
             "INSERT INTO notifications (id, user_id, title, message, type, is_read, link, created_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
-            (notif_id, user_id, title, message, notif_type, link, now)
+            (notif_id, user_id, title, message, notif_type, link, now),
         )
-        conn.commit()
         return notif_id
-    finally:
-        conn.close()
+
+
+def check_db_health() -> Dict[str, Any]:
+    backend = get_db_backend()
+    start = time.time()
+    try:
+        row = execute_one("SELECT 1 AS ok")
+        migrations = execute_query("SELECT version FROM schema_migrations ORDER BY version")
+        latency_ms = round((time.time() - start) * 1000, 2)
+        return {
+            "healthy": bool(row and row.get("ok") == 1),
+            "backend": backend,
+            "is_sqlite_dev": backend == "sqlite",
+            "host": YB_CONFIG["host"] if backend == "yugabyte" else None,
+            "port": YB_CONFIG["port"] if backend == "yugabyte" else None,
+            "latency_ms": latency_ms,
+            "migrations_applied": [m["version"] for m in migrations],
+        }
+    except Exception as exc:
+        return {
+            "healthy": False,
+            "backend": backend,
+            "is_sqlite_dev": backend == "sqlite",
+            "error": str(exc),
+        }
 
 
 if __name__ == "__main__":
-    init_db()
-    print("Database initialized successfully at:", DB_PATH)
+    applied = run_migrations()
+    print(f"Migrations complete ({get_db_backend()}). Newly applied: {applied}")

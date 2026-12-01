@@ -93,7 +93,12 @@ export const WorkerDashboard: React.FC = () => {
                 Verified Gig Earner Profile
               </span>
               {assessment?.drunix_status && (
-                <DrunixBadge isSimulation={assessment.drunix_status === 'simulated'} txId={assessment.drunix_tx_id} />
+                <DrunixBadge
+                  isSimulation={assessment.drunix_status === 'simulated'}
+                  status={assessment.drunix_status}
+                  txId={assessment.drunix_tx_id}
+                  height={assessment.drunix_block_height}
+                />
               )}
             </div>
             <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">

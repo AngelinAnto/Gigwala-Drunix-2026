@@ -1,0 +1,20 @@
+[
+  {
+    "name": "WorkerIdentityVault",
+    "policy": "OR('Org1MSP.member', 'Org2MSP.member')",
+    "requiredPeerCount": 1,
+    "maxPeerCount": 1,
+    "blockToLive": 0,
+    "memberOnlyRead": true,
+    "memberOnlyWrite": true
+  },
+  {
+    "name": "WorkerTransientEvidence",
+    "policy": "OR('Org1MSP.member')",
+    "requiredPeerCount": 0,
+    "maxPeerCount": 1,
+    "blockToLive": 100,
+    "memberOnlyRead": true,
+    "memberOnlyWrite": true
+  }
+]

@@ -1,20 +1,33 @@
 """
 GigWala Security & Authentication Module
-PBKDF2-HMAC-SHA256 password hashing with unique salts.
-Cryptographically signed stateless JWT-compatible session tokens.
-Role-based authorization and session verification.
+- PBKDF2-HMAC-SHA256 password hashing with 16-byte CSPRNG salts and 100k iterations.
+- Stateless HMAC-SHA256 JWT tokens with jti, iss, iat, exp claims.
+- Fails startup in production if GIGWALA_SECRET_KEY is missing or weak.
 """
 
 import os
+import re
 import hmac
-import hashlib
-import base64
+import uuid
 import json
 import time
-from typing import Optional, Dict, Any
+import base64
+import hashlib
+from typing import Optional, Dict, Any, Tuple
 
-SECRET_KEY = os.environ.get("GIGWALA_SECRET_KEY", "gigwala_drunix_secure_secret_key_2026_finance_poc")
-TOKEN_EXPIRY_SECONDS = 86400 * 7  # 7 days
+from app.core.config import load_jwt_secret
+
+SECRET_KEY = load_jwt_secret()
+TOKEN_EXPIRY_SECONDS = int(os.environ.get("TOKEN_EXPIRY_SECONDS", str(86400)))  # 24 hours
+TOKEN_ISSUER = "gigwala-api"
+
+
+def validate_password_strength(password: str) -> Tuple[bool, Optional[str]]:
+    if not isinstance(password, str) or len(password) < 8:
+        return False, "Password must be at least 8 characters long"
+    if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        return False, "Password must include at least one letter and one number"
+    return True, None
 
 
 def hash_password(password: str) -> str:
@@ -45,17 +58,20 @@ def _b64_decode(data: str) -> bytes:
 
 
 def create_access_token(user_id: str, role: str, email: str, name: str) -> str:
+    now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
     payload = {
         "sub": user_id,
         "role": role,
         "email": email,
         "name": name,
-        "iat": int(time.time()),
-        "exp": int(time.time()) + TOKEN_EXPIRY_SECONDS,
+        "iss": TOKEN_ISSUER,
+        "jti": uuid.uuid4().hex,
+        "iat": now,
+        "exp": now + TOKEN_EXPIRY_SECONDS,
     }
-    header_b64 = _b64_encode(json.dumps(header).encode("utf-8"))
-    payload_b64 = _b64_encode(json.dumps(payload).encode("utf-8"))
+    header_b64 = _b64_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    payload_b64 = _b64_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     signing_input = f"{header_b64}.{payload_b64}".encode("utf-8")
     signature = hmac.new(SECRET_KEY.encode("utf-8"), signing_input, hashlib.sha256).digest()
     sig_b64 = _b64_encode(signature)
@@ -64,6 +80,8 @@ def create_access_token(user_id: str, role: str, email: str, name: str) -> str:
 
 def verify_access_token(token: str) -> Optional[Dict[str, Any]]:
     try:
+        if not token or not isinstance(token, str):
+            return None
         parts = token.split(".")
         if len(parts) != 3:
             return None
@@ -73,8 +91,15 @@ def verify_access_token(token: str) -> Optional[Dict[str, Any]]:
         actual_sig = _b64_decode(sig_b64)
         if not hmac.compare_digest(expected_sig, actual_sig):
             return None
+        header = json.loads(_b64_decode(header_b64).decode("utf-8"))
+        if header.get("alg") != "HS256":
+            return None
         payload = json.loads(_b64_decode(payload_b64).decode("utf-8"))
+        if payload.get("iss") != TOKEN_ISSUER:
+            return None
         if payload.get("exp", 0) < time.time():
+            return None
+        if not payload.get("sub") or payload.get("role") not in {"worker", "lender", "admin"}:
             return None
         return payload
     except Exception:

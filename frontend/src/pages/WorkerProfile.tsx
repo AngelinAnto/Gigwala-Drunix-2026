@@ -64,13 +64,13 @@ const WorkerProfile: React.FC = () => {
     finally { setSaving(false); }
   };
 
-  const handleConsent = async () => {
-    setConsentLoading(true); setError('');
+  const handleConsent = async (grant = true) => {
+    setConsentLoading(true); setError(''); setSuccess('');
     try {
-      await api.submitConsent('assessment,document_processing,lender_sharing');
-      setSuccess('Consent recorded. Thank you.');
+      await api.submitConsent('INCOME_ASSESSMENT_AND_REPAYMENT_ONLY', grant, 'DPDP-2023-v1');
+      setSuccess(grant ? 'DPDP consent recorded.' : 'DPDP consent withdrawn. New processing blocked.');
       const d = await api.getWorkerProfile();
-      setProfile(d.profile);
+      setProfile(d.profile || d);
     } catch (e: any) { setError(e.message); }
     finally { setConsentLoading(false); }
   };
@@ -111,16 +111,22 @@ const WorkerProfile: React.FC = () => {
                 <p className="text-slate-500 text-xs mt-1">Scope: Assessment · Document Processing · Lender Sharing</p>
               )}
               {!profile?.consent_given && (
-                <button onClick={handleConsent} disabled={consentLoading}
+                <button onClick={() => handleConsent(true)} disabled={consentLoading}
                   className="mt-3 px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white rounded-lg text-sm font-medium transition disabled:opacity-50">
-                  {consentLoading ? 'Recording…' : 'Give Consent'}
+                  {consentLoading ? 'Recording…' : 'Give Explicit Consent'}
                 </button>
               )}
               {profile?.consent_given && (
-                <button onClick={handleConsent} disabled={consentLoading}
-                  className="mt-3 px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-slate-300 rounded-lg text-xs transition disabled:opacity-50">
-                  {consentLoading ? 'Updating…' : 'Renew Consent'}
-                </button>
+                <div className="mt-3 flex gap-2">
+                  <button onClick={() => handleConsent(true)} disabled={consentLoading}
+                    className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-slate-300 rounded-lg text-xs transition disabled:opacity-50">
+                    {consentLoading ? 'Updating…' : 'Renew Consent'}
+                  </button>
+                  <button onClick={() => handleConsent(false)} disabled={consentLoading}
+                    className="px-3 py-1.5 bg-rose-900/50 hover:bg-rose-800/60 text-rose-300 border border-rose-500/30 rounded-lg text-xs transition disabled:opacity-50">
+                    Withdraw Consent
+                  </button>
+                </div>
               )}
             </div>
           </div>

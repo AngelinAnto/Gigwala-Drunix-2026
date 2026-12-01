@@ -57,3 +57,5 @@ backend/reports_out/*
 !backend/reports_out/.gitkeep
 backend/gigwala.db
 backend/gigwala.db-journal
+backend/gigwala.db-wal
+backend/gigwala.db-shm

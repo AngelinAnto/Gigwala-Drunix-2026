@@ -81,22 +81,20 @@ export const AssessmentView: React.FC = () => {
         <div className="flex flex-wrap gap-2">
           {assessment && (
             <>
-              <a
-                href={`/api/worker/assessments/${assessment.id}/download-report?type=evidence`}
-                target="_blank"
-                rel="noreferrer"
+              <button
+                type="button"
+                onClick={() => api.downloadReport(assessment.id, 'evidence').catch((e) => alert(e.message))}
                 className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-semibold shadow-xs flex items-center gap-1.5 cursor-pointer"
               >
                 <span>📥</span> Download Evidence Pack PDF
-              </a>
-              <a
-                href={`/api/worker/assessments/${assessment.id}/download-report?type=why`}
-                target="_blank"
-                rel="noreferrer"
+              </button>
+              <button
+                type="button"
+                onClick={() => api.downloadReport(assessment.id, 'why').catch((e) => alert(e.message))}
                 className="px-3.5 py-2 bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
               >
                 <span>📘</span> Why Your Grades PDF
-              </a>
+              </button>
             </>
           )}
         </div>
@@ -303,16 +301,26 @@ export const AssessmentView: React.FC = () => {
           <div className="bg-slate-950 text-slate-100 p-6 sm:p-8 rounded-3xl border border-slate-800 shadow-xl space-y-5">
             <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-4 border-b border-slate-800 pb-4">
               <div>
-                <div className="flex items-center gap-2 mb-1">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                <div className="flex items-center gap-2 mb-1 flex-wrap">
+                  <DrunixBadge
+                    isSimulation={assessment.drunix_status === 'simulated'}
+                    status={assessment.drunix_status}
+                    txId={assessment.drunix_tx_id}
+                    height={assessment.drunix_block_height}
+                  />
                   <span className="text-xs font-bold uppercase tracking-wider text-sky-400">
-                    DRUNIX AssessmentRegistry Integration
+                    DRUNIX AssessmentRegistry
                   </span>
                   <span className="text-[10px] bg-slate-800 text-slate-300 px-2 py-0.5 rounded border border-slate-700">
                     Go Chaincode v1.1.0
                   </span>
                 </div>
                 <h3 className="text-lg font-bold text-white">Tamper-Evident Assessment Anchor</h3>
+                {assessment.drunix_status === 'failed' && (
+                  <p className="text-xs text-rose-400 mt-1">
+                    Real-network anchoring failed ({assessment.drunix?.error || 'Gateway unreachable'}). Assessment was NOT marked committed.
+                  </p>
+                )}
               </div>
 
               <button

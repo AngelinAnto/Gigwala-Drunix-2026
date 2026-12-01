@@ -27,6 +27,7 @@ export interface WorkerProfile {
   monthly_target_earnings: number;
   consent_given: boolean | number;
   consent_timestamp?: string;
+  consent_version?: string;
 }
 
 export interface UploadedDocument {
@@ -36,7 +37,8 @@ export interface UploadedDocument {
   platform_name?: string;
   filename: string;
   file_size: number;
-  status: 'uploaded' | 'processing' | 'verified' | 'partially_verified' | 'unverified' | 'reconciliation_failed' | 'manual_review_required';
+  status: 'uploaded' | 'processing' | 'verified' | 'partially_verified' | 'unverified' | 'unmatched' | 'duplicate' | 'conflicting' | 'reconciliation_failed' | 'manual_review_required';
+  reconciliation_status?: string;
   opening_balance: number;
   closing_balance: number;
   calculated_closing: number;
@@ -44,6 +46,9 @@ export interface UploadedDocument {
   total_credits: number;
   total_debits: number;
   verified_share: number;
+  duplicate_count?: number;
+  unmatched_count?: number;
+  conflicting_count?: number;
   reconciliation_details?: any;
   created_at: string;
 }
@@ -72,6 +77,7 @@ export interface Assessment {
   flags: string[];
   reason_codes: Array<{ code: string; worker_text: string; severity: string }>;
   repayment_recommendation?: any;
+  reconciliation_summary?: any;
   feature_digest: string;
   worker_hash: string;
   report_pdf_path?: string;
@@ -79,6 +85,7 @@ export interface Assessment {
   drunix_status: string;
   drunix_tx_id?: string;
   drunix_block_height?: number;
+  drunix?: any;
   created_at: string;
 }
 
@@ -142,10 +149,12 @@ export interface DrunixBlock {
   decision_ref?: string;
   decided_by_msp?: string;
   status: 'simulated' | 'committed' | 'pending' | 'failed';
+  network_mode?: string;
+  gateway_endpoint?: string;
+  error_message?: string;
   timestamp: string;
 }
 
-// Token helper
 export const getToken = (): string | null => localStorage.getItem('gigwala_token');
 export const setToken = (t: string) => localStorage.setItem('gigwala_token', t);
 export const removeToken = () => localStorage.removeItem('gigwala_token');
@@ -182,6 +191,8 @@ const request = async (endpoint: string, options: RequestInit = {}): Promise<any
 };
 
 export const api = {
+  getHealth: () => request('/health'),
+
   // Auth
   login: (email: string, password: string) =>
     request('/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) }),
@@ -193,8 +204,11 @@ export const api = {
   getWorkerProfile: () => request('/worker/profile'),
   updateWorkerProfile: (data: any) =>
     request('/worker/profile', { method: 'PUT', body: JSON.stringify(data) }),
-  submitConsent: (scope?: string) =>
-    request('/worker/consent', { method: 'POST', body: JSON.stringify({ scope }) }),
+  submitConsent: (scope?: string, granted = true, consentVersion = 'DPDP-2023-v1') =>
+    request('/worker/consent', {
+      method: 'POST',
+      body: JSON.stringify({ scope, granted, consent_version: consentVersion }),
+    }),
 
   // Documents
   getDocuments: (workerId?: string) =>
@@ -217,6 +231,29 @@ export const api = {
   getLatestAssessment: (workerId?: string) =>
     request(`/worker/assessments/latest${workerId ? `?worker_id=${workerId}` : ''}`),
   getAssessmentById: (id: string) => request(`/worker/assessments/${id}`),
+  downloadReport: async (assessmentId: string, type: 'evidence' | 'why') => {
+    const token = getToken();
+    const res = await fetch(`${API_BASE}/worker/assessments/${assessmentId}/download-report?type=${type}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      let msg = `Download failed (HTTP ${res.status})`;
+      try {
+        const err = await res.json();
+        msg = err.error || msg;
+      } catch {}
+      throw new Error(msg);
+    }
+    const blob = await res.blob();
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `GigWala_${type}_${assessmentId}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
+  },
 
   // Loan Applications
   applyForLoan: (requestedAmount: number, requestedTenureDays: number, purpose: string, assessmentId?: string) =>

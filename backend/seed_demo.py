@@ -36,10 +36,10 @@ def seed_all_demo_data():
     conn = get_db_connection()
     cursor = conn.cursor()
 
-    # Clear old demo data
+    # Clear old demo data (respecting FK dependency order)
     tables = [
-        "audit_logs", "notifications", "drunix_ledger",
-        "schedule_revision_proposals", "repayment_instalments",
+        "audit_logs", "notifications", "consent_records", "document_reconciliations",
+        "drunix_ledger", "schedule_revision_proposals", "repayment_instalments",
         "repayment_schedules", "loans", "loan_applications",
         "assessments", "uploaded_documents", "lender_profiles",
         "worker_profiles", "users"
@@ -113,8 +113,9 @@ def seed_all_demo_data():
         """, (*doc, now_str))
 
     print("Seeding assessments and anchoring to DRUNIX...")
-    # Salt for digests
-    salt = "gigwala_dev_salt_change_me_before_real_deployment_2026"
+    # Salt for digests (from config, never hardcoded secret)
+    from app.core.config import load_data_salt
+    salt = load_data_salt()
 
     # Assessment A: Selvi R (Strong, GAI 82.5, Band C2_ADEQUATE, Grade E1, Routing PROCEED_TO_LENDER_UNDERWRITING)
     ass_selvi_id = "GWA-SELVI-001"

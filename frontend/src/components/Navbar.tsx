@@ -11,6 +11,11 @@ export const Navbar: React.FC = () => {
   const [notifications, setNotifications] = useState<any[]>([]);
   const [showNotifs, setShowNotifs] = useState(false);
   const [showPersonaMenu, setShowPersonaMenu] = useState(false);
+  const [sysHealth, setSysHealth] = useState<any | null>(null);
+
+  useEffect(() => {
+    api.getHealth().then(setSysHealth).catch(() => {});
+  }, []);
 
   useEffect(() => {
     if (user) {
@@ -56,12 +61,24 @@ export const Navbar: React.FC = () => {
 
   return (
     <header className="bg-white border-b border-slate-200 sticky top-0 z-40 shadow-xs">
-      {/* Top Banner Notice: Synthetic Data */}
+      {/* Top Banner Notice: Authentic Environment Telemetry */}
       <div className="bg-slate-900 text-slate-300 px-4 py-1.5 text-xs flex justify-between items-center border-b border-slate-800">
         <div className="flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+          <span className={`w-2 h-2 rounded-full ${
+            sysHealth?.status === 'healthy'
+              ? 'bg-emerald-400'
+              : sysHealth?.status === 'degraded'
+              ? 'bg-amber-400'
+              : 'bg-slate-400'
+          }`}></span>
           <span>
-            <strong className="text-white">DEMO ENVIRONMENT:</strong> Synthetic gig worker evidence reconciled & anchored into <strong>DRUNIX Hyperledger Fabric</strong>.
+            <strong className="text-white">
+              {sysHealth?.drunix?.mode === 'REAL_NETWORK'
+                ? (sysHealth?.drunix?.connected ? 'DRUNIX NETWORK CONNECTED:' : 'DRUNIX NETWORK UNREACHABLE:')
+                : 'LOCAL SIMULATION MODE:'}
+            </strong>{' '}
+            DB: <strong>{sysHealth?.database?.backend === 'yugabyte' ? 'YugabyteDB' : 'SQLite (Dev)'}</strong> ·{' '}
+            KeyDB: <strong>{sysHealth?.keydb?.mode === 'keydb' ? (sysHealth?.keydb?.healthy ? 'KeyDB Connected' : 'KeyDB Offline') : 'In-Memory TTL'}</strong>
           </span>
         </div>
         <div className="flex items-center gap-3">

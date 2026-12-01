@@ -1,26 +1,26 @@
 """
 GigWala Loan & Repayment Service
-Handles:
-1. Complete loan application lifecycle (Draft -> Submitted -> Approved/Rejected -> Active -> Completed)
-2. Lender underwriting and term structuring (fixed weekly/monthly schedules)
-3. External disbursement recording
-4. External repayment confirmation recording (Lender-confirmed, no money handling)
-5. Overdue detection and missed repayment workflow
-6. Proposed repayment schedule revision (System proposes, lender MUST approve before activation)
-7. Immutable audit history for all schedule modifications
+Enforces:
+- Worker DPDP consent check prior to application submission.
+- Strict lender authorization: only the assigned lender can decide applications,
+  confirm external repayments, or approve/reject repayment schedule revisions.
+- GigWala never moves, collects, or holds funds; payment confirmations are explicitly
+  recorded as lender-attested external payment confirmations.
+- Proposed schedule revisions cannot replace active schedules without lender approval.
 """
 
-import os
-import json
+import uuid
 import logging
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Optional
 
 from app.core.database import (
-    get_db_connection, execute_query, execute_one, execute_update,
-    record_audit, create_notification
+    execute_one,
+    record_audit,
+    create_notification,
+    transaction,
 )
-from app.drunix.adapter import anchor_decision_reference
+from app.drunix.adapter import anchor_decision_reference, DrunixNetworkError
 
 logger = logging.getLogger("gigwala.loan_service")
 
@@ -30,156 +30,221 @@ def submit_loan_application(
     requested_amount: float,
     requested_tenure_days: int,
     purpose: str,
-    assessment_id: Optional[str] = None
+    assessment_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Worker submits a formal credit application."""
-    app_id = f"app_{int(datetime.now().timestamp() * 1000)}"
-    now = datetime.now(timezone.utc).isoformat()
+    if requested_amount <= 0 or requested_amount > 500000:
+        raise ValueError("Requested loan amount must be between ₹1 and ₹5,00,000")
+    if requested_tenure_days < 7 or requested_tenure_days > 730:
+        raise ValueError("Requested tenure must be between 7 and 730 days")
 
     worker = execute_one("SELECT * FROM worker_profiles WHERE id = ?", (worker_id,))
     if not worker:
         raise ValueError("Worker profile not found")
+    if not worker.get("consent_given"):
+        raise PermissionError("Explicit DPDP consent is required before submitting a loan application")
 
     if not assessment_id:
-        # Fetch latest assessment
         latest_ass = execute_one(
             "SELECT id FROM assessments WHERE worker_id = ? ORDER BY created_at DESC LIMIT 1",
-            (worker_id,)
+            (worker_id,),
         )
         if latest_ass:
             assessment_id = latest_ass["id"]
+    else:
+        ass = execute_one("SELECT id, worker_id FROM assessments WHERE id = ?", (assessment_id,))
+        if not ass or ass["worker_id"] != worker_id:
+            raise PermissionError("Referenced assessment does not belong to this worker")
 
-    # Assign default lender (e.g. Citi / Partner NBFC)
-    lender = execute_one("SELECT id FROM lender_profiles LIMIT 1")
+    lender = execute_one("SELECT id FROM lender_profiles ORDER BY created_at ASC LIMIT 1")
     lender_id = lender["id"] if lender else None
 
-    conn = get_db_connection()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("""
+    app_id = f"app_{int(datetime.now().timestamp() * 1000)}_{uuid.uuid4().hex[:6]}"
+    now = datetime.now(timezone.utc).isoformat()
+
+    with transaction() as conn:
+        conn.execute(
+            """
             INSERT INTO loan_applications (
                 id, worker_id, assessment_id, requested_amount,
                 requested_tenure_days, purpose, status, assigned_lender_id,
                 created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, 'submitted', ?, ?, ?)
-        """, (
-            app_id, worker_id, assessment_id, requested_amount,
-            requested_tenure_days, purpose, lender_id, now, now
-        ))
-        conn.commit()
-    finally:
-        conn.close()
+            """,
+            (
+                app_id,
+                worker_id,
+                assessment_id,
+                requested_amount,
+                requested_tenure_days,
+                purpose,
+                lender_id,
+                now,
+                now,
+            ),
+        )
 
     record_audit(
         action="LOAN_APPLICATION_SUBMITTED",
         entity_type="loan_applications",
         entity_id=app_id,
-        details={"requestedAmount": requested_amount, "tenureDays": requested_tenure_days},
+        details={
+            "requestedAmount": requested_amount,
+            "tenureDays": requested_tenure_days,
+            "assignedLenderId": lender_id,
+        },
         user_id=worker["user_id"],
-        role="worker"
+        role="worker",
     )
 
     create_notification(
         user_id=worker["user_id"],
         title="Application Submitted",
-        message=f"Loan application for ₹{requested_amount:,.2f} submitted to lender for credit review.",
+        message=f"Loan application for ₹{requested_amount:,.2f} submitted to partner lender for underwriting.",
         notif_type="info",
-        link=f"/worker/applications/{app_id}"
+        link="/worker/dashboard",
     )
 
-    return {"application_id": app_id, "status": "submitted", "created_at": now}
+    return {
+        "application_id": app_id,
+        "status": "submitted",
+        "assigned_lender_id": lender_id,
+        "created_at": now,
+    }
+
+
+def _require_authorized_lender(lender_user_id: str, expected_lender_id: Optional[str]) -> Dict[str, Any]:
+    lender = execute_one("SELECT * FROM lender_profiles WHERE user_id = ?", (lender_user_id,))
+    if not lender:
+        raise PermissionError("No lender profile registered for this account")
+    if expected_lender_id and lender["id"] != expected_lender_id:
+        raise PermissionError("You are not the assigned lender authorized for this record")
+    return lender
 
 
 def lender_decide_application(
     application_id: str,
-    decision: str,  # "approved" or "rejected"
+    decision: str,
     lender_user_id: str,
     principal_amount: Optional[float] = None,
     interest_rate_apr: Optional[float] = None,
     tenure_days: Optional[int] = None,
     repayment_frequency: str = "weekly",
+    num_instalments: Optional[int] = None,
+    instalment_amount_override: Optional[float] = None,
+    disbursement_ref: Optional[str] = None,
     lender_notes: Optional[str] = None,
-    decision_reason: Optional[str] = None
+    decision_reason: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Lender records the underwriting decision.
-    GigWala NEVER auto-decides; lender always decides.
-    If approved, creates the loan and fixed repayment schedule.
-    Anchors decision reference to DRUNIX blockchain.
-    """
+    """Assigned lender approves or rejects a loan application."""
     now = datetime.now(timezone.utc).isoformat()
     app = execute_one("SELECT * FROM loan_applications WHERE id = ?", (application_id,))
     if not app:
         raise ValueError(f"Application {application_id} not found")
 
-    lender = execute_one("SELECT * FROM lender_profiles WHERE user_id = ?", (lender_user_id,))
-    lender_id = lender["id"] if lender else "lp_citi_demo"
+    if app["status"] in ("approved", "rejected", "active", "completed", "cancelled"):
+        raise ValueError(f"Application {application_id} already has terminal decision status '{app['status']}'")
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
+    lender = _require_authorized_lender(lender_user_id, app.get("assigned_lender_id"))
+    lender_id = lender["id"]
 
-    try:
-        if decision == "rejected":
-            cursor.execute("""
+    drunix_status = "skipped"
+    drunix_error = None
+
+    if decision == "rejected":
+        reason_text = decision_reason or "Does not meet lender debt-service criteria"
+        with transaction() as conn:
+            conn.execute(
+                """
                 UPDATE loan_applications SET
                     status = 'rejected',
+                    assigned_lender_id = ?,
                     lender_notes = ?,
                     decision_reason = ?,
                     updated_at = ?
                 WHERE id = ?
-            """, (lender_notes, decision_reason or "Does not meet lender debt-service criteria", now, application_id))
-            conn.commit()
+                """,
+                (lender_id, lender_notes, reason_text, now, application_id),
+            )
 
-            # Anchor rejection decision to DRUNIX
-            if app["assessment_id"]:
-                anchor_decision_reference(app["assessment_id"], f"REJECTED: {decision_reason}")
+        if app.get("assessment_id"):
+            try:
+                anchor_decision_reference(app["assessment_id"], f"REJECTED: {reason_text}")
+                drunix_status = "anchored"
+            except (DrunixNetworkError, ValueError) as exc:
+                drunix_status = "failed"
+                drunix_error = str(exc)
 
-            # Notify worker
-            worker = execute_one("SELECT user_id FROM worker_profiles WHERE id = ?", (app["worker_id"],))
-            if worker:
-                create_notification(
-                    user_id=worker["user_id"],
-                    title="Loan Application Update",
-                    message=f"Your loan application has been declined by the lender. Reason: {decision_reason}",
-                    notif_type="warning"
-                )
+        record_audit(
+            action="LOAN_REJECTED",
+            entity_type="loan_applications",
+            entity_id=application_id,
+            details={"reason": reason_text, "lenderId": lender_id, "drunixDecision": drunix_status},
+            user_id=lender_user_id,
+            role="lender",
+        )
 
-            return {"application_id": application_id, "status": "rejected", "decided_at": now}
+        worker = execute_one("SELECT user_id FROM worker_profiles WHERE id = ?", (app["worker_id"],))
+        if worker:
+            create_notification(
+                user_id=worker["user_id"],
+                title="Loan Application Update",
+                message=f"Your loan application was declined by the lender. Reason: {reason_text}",
+                notif_type="warning",
+            )
 
-        elif decision == "approved":
-            principal = float(principal_amount or app["requested_amount"])
-            rate = float(interest_rate_apr or 14.0)
-            tenure = int(tenure_days or app["requested_tenure_days"])
-            freq = repayment_frequency or "weekly"
+        return {
+            "application_id": application_id,
+            "status": "rejected",
+            "decided_at": now,
+            "drunix_decision": drunix_status,
+            "drunix_error": drunix_error,
+        }
 
-            # Calculate fixed repayment schedule
-            # Simple flat APR interest for micro-credit transparency
-            # interest = principal * (rate / 100) * (tenure / 365)
-            interest_amount = principal * (rate / 100.0) * (tenure / 365.0)
-            total_repayable = round(principal + interest_amount, 2)
+    elif decision == "approved":
+        principal = float(principal_amount or app["requested_amount"])
+        rate = float(interest_rate_apr if interest_rate_apr is not None else 14.0)
+        tenure = int(tenure_days or app["requested_tenure_days"])
+        freq = repayment_frequency if repayment_frequency in ("weekly", "monthly") else "weekly"
 
-            interval_days = 7 if freq == "weekly" else 30
-            total_instalments = max(1, tenure // interval_days)
-            instalment_amt = round(total_repayable / total_instalments, 2)
-            principal_per_inst = round(principal / total_instalments, 2)
-            interest_per_inst = round(interest_amount / total_instalments, 2)
+        if principal <= 0 or rate < 0 or tenure <= 0:
+            raise ValueError("Invalid approved loan terms (principal, APR, and tenure must be positive)")
 
-            loan_id = f"loan_{int(datetime.now().timestamp() * 1000)}"
-            disb_ref = f"UTR_CITI_{int(datetime.now().timestamp() * 1000)}"
+        interest_amount = principal * (rate / 100.0) * (tenure / 365.0)
+        total_repayable = round(principal + interest_amount, 2)
 
-            # First instalment due date: next interval
-            first_due_date = (datetime.now() + timedelta(days=interval_days)).strftime("%Y-%m-%d")
+        interval_days = 7 if freq == "weekly" else 30
+        total_instalments = int(num_instalments) if (num_instalments and int(num_instalments) > 0) else max(1, tenure // interval_days)
+        instalment_amt = (
+            round(float(instalment_amount_override), 2)
+            if (instalment_amount_override and float(instalment_amount_override) > 0)
+            else round(total_repayable / total_instalments, 2)
+        )
+        if instalment_amount_override and float(instalment_amount_override) > 0:
+            total_repayable = round(instalment_amt * total_instalments, 2)
 
-            cursor.execute("""
+        principal_per_inst = round(principal / total_instalments, 2)
+        interest_per_inst = round((total_repayable - principal) / total_instalments, 2)
+
+        loan_id = f"loan_{int(datetime.now().timestamp() * 1000)}_{uuid.uuid4().hex[:6]}"
+        disb_ref = (disbursement_ref or "").strip() or f"EXT_DISB_{int(datetime.now().timestamp() * 1000)}"
+        first_due_date = (datetime.now() + timedelta(days=interval_days)).strftime("%Y-%m-%d")
+
+        with transaction() as conn:
+            conn.execute(
+                """
                 UPDATE loan_applications SET
                     status = 'approved',
+                    assigned_lender_id = ?,
                     lender_notes = ?,
-                    decision_reason = 'Approved under Citi/NBFC micro-credit program',
+                    decision_reason = ?,
                     updated_at = ?
                 WHERE id = ?
-            """, (lender_notes, now, application_id))
+                """,
+                (lender_id, lender_notes, decision_reason or "Approved by lender under credit policy", now, application_id),
+            )
 
-            cursor.execute("""
+            conn.execute(
+                """
                 INSERT INTO loans (
                     id, application_id, worker_id, lender_id,
                     principal_amount, interest_rate_apr, tenure_days,
@@ -188,84 +253,94 @@ def lender_decide_application(
                     status, disbursed_at, external_disbursement_ref,
                     next_due_date, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'active', ?, ?, ?, ?)
-            """, (
-                loan_id, application_id, app["worker_id"], lender_id,
-                principal, rate, tenure, freq, total_instalments,
-                instalment_amt, total_repayable, total_repayable,
-                now, disb_ref, first_due_date, now
-            ))
+                """,
+                (
+                    loan_id, application_id, app["worker_id"], lender_id,
+                    principal, rate, tenure, freq, total_instalments,
+                    instalment_amt, total_repayable, total_repayable,
+                    now, disb_ref, first_due_date, now,
+                ),
+            )
 
-            # Create initial Repayment Schedule (Version 1, Active)
             schedule_id = f"sched_{loan_id}_v1"
-            cursor.execute("""
+            conn.execute(
+                """
                 INSERT INTO repayment_schedules (
                     id, loan_id, version, status, created_by_role,
                     reason, proposed_at, decided_at, decided_by_user_id, created_at
                 ) VALUES (?, ?, 1, 'active', 'lender', 'Original lender approved terms', ?, ?, ?, ?)
-            """, (schedule_id, loan_id, now, now, lender_user_id, now))
+                """,
+                (schedule_id, loan_id, now, now, lender_user_id, now),
+            )
 
-            # Create individual instalments
             start_date = datetime.now()
             for i in range(1, total_instalments + 1):
                 inst_id = f"inst_{schedule_id}_{i}"
                 due = (start_date + timedelta(days=i * interval_days)).strftime("%Y-%m-%d")
-                cursor.execute("""
+                conn.execute(
+                    """
                     INSERT INTO repayment_instalments (
                         id, schedule_id, loan_id, instalment_number,
                         due_date, amount, principal_component, interest_component,
                         status, paid_amount, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0.0, ?)
-                """, (
-                    inst_id, schedule_id, loan_id, i, due, instalment_amt,
-                    principal_per_inst, interest_per_inst, now
-                ))
-
-            conn.commit()
-
-            # Anchor decision reference to DRUNIX
-            if app["assessment_id"]:
-                anchor_decision_reference(app["assessment_id"], f"APPROVED: Loan {loan_id}, Principal ₹{principal}, Ref: {disb_ref}")
-
-            record_audit(
-                action="LOAN_APPROVED",
-                entity_type="loans",
-                entity_id=loan_id,
-                details={
-                    "applicationId": application_id,
-                    "principal": principal,
-                    "tenureDays": tenure,
-                    "instalments": total_instalments,
-                    "instalmentAmount": instalment_amt
-                },
-                user_id=lender_user_id,
-                role="lender"
-            )
-
-            # Notify worker
-            worker = execute_one("SELECT user_id FROM worker_profiles WHERE id = ?", (app["worker_id"],))
-            if worker:
-                create_notification(
-                    user_id=worker["user_id"],
-                    title="Loan Approved & Disbursed!",
-                    message=f"Your loan of ₹{principal:,.2f} is approved! Disbursed with ref {disb_ref}. First repayment due {first_due_date}.",
-                    notif_type="success",
-                    link=f"/worker/repayments"
+                    """,
+                    (
+                        inst_id, schedule_id, loan_id, i, due, instalment_amt,
+                        principal_per_inst, interest_per_inst, now,
+                    ),
                 )
 
-            return {
-                "application_id": application_id,
-                "loan_id": loan_id,
-                "status": "approved",
-                "principal_amount": principal,
-                "instalment_amount": instalment_amt,
-                "total_instalments": total_instalments,
-                "disbursement_ref": disb_ref
-            }
-        else:
-            raise ValueError(f"Unknown decision '{decision}'. Expected 'approved' or 'rejected'.")
+        if app.get("assessment_id"):
+            try:
+                anchor_decision_reference(app["assessment_id"], f"APPROVED: Loan {loan_id}, Principal INR {principal:.2f}, Ref: {disb_ref}")
+                drunix_status = "anchored"
+            except (DrunixNetworkError, ValueError) as exc:
+                drunix_status = "failed"
+                drunix_error = str(exc)
 
-    finally:
-        conn.close()
+        record_audit(
+            action="LOAN_APPROVED",
+            entity_type="loans",
+            entity_id=loan_id,
+            details={
+                "applicationId": application_id,
+                "lenderId": lender_id,
+                "principal": principal,
+                "tenureDays": tenure,
+                "instalments": total_instalments,
+                "drunixDecision": drunix_status,
+            },
+            user_id=lender_user_id,
+            role="lender",
+        )
+
+        worker = execute_one("SELECT user_id FROM worker_profiles WHERE id = ?", (app["worker_id"],))
+        if worker:
+            create_notification(
+                user_id=worker["user_id"],
+                title="Loan Approved (External Disbursement Recorded)",
+                message=(
+                    f"Lender approved ₹{principal:,.2f} (ref: {disb_ref}). "
+                    f"First instalment due {first_due_date}."
+                ),
+                notif_type="success",
+                link="/worker/repayments",
+            )
+
+        return {
+            "application_id": application_id,
+            "loan_id": loan_id,
+            "status": "approved",
+            "principal_amount": principal,
+            "instalment_amount": instalment_amt,
+            "total_instalments": total_instalments,
+            "disbursement_ref": disb_ref,
+            "drunix_decision": drunix_status,
+            "drunix_error": drunix_error,
+        }
+    else:
+        raise ValueError(f"Unknown decision '{decision}'. Expected 'approved' or 'rejected'.")
 
 
 def confirm_repayment_payment(
@@ -273,11 +348,11 @@ def confirm_repayment_payment(
     paid_amount: float,
     external_txn_ref: str,
     lender_user_id: str,
-    notes: Optional[str] = None
+    notes: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Lender confirms that a repayment instalment has arrived externally (e.g. UPI / NACH / Bank transfer).
-    GigWala does NOT move money; it records lender-attested confirmation.
+    Authorized lender records confirmation of an external payment.
+    Distinct from independently verified bank/UPI data; no funds flow through GigWala.
     """
     inst = execute_one("SELECT * FROM repayment_instalments WHERE id = ?", (instalment_id,))
     if not inst:
@@ -287,16 +362,19 @@ def confirm_repayment_payment(
     if not loan:
         raise ValueError(f"Loan {inst['loan_id']} not found")
 
+    _require_authorized_lender(lender_user_id, loan["lender_id"])
+
+    if not external_txn_ref or not external_txn_ref.strip():
+        raise ValueError("External transaction reference is required")
+
     now = datetime.now(timezone.utc).isoformat()
     paid_amt = float(paid_amount)
     expected_amt = float(inst["amount"])
     new_status = "paid" if paid_amt >= expected_amt else "partially_paid"
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    try:
-        # Update instalment
-        cursor.execute("""
+    with transaction() as conn:
+        conn.execute(
+            """
             UPDATE repayment_instalments SET
                 status = ?,
                 paid_amount = ?,
@@ -305,34 +383,45 @@ def confirm_repayment_payment(
                 lender_confirmed_by_id = ?,
                 lender_notes = ?
             WHERE id = ?
-        """, (new_status, paid_amt, now, external_txn_ref, lender_user_id, notes, instalment_id))
+            """,
+            (
+                new_status,
+                paid_amt,
+                now,
+                external_txn_ref.strip(),
+                lender_user_id,
+                notes or "Lender-confirmed external payment (not independently bank-verified)",
+                instalment_id,
+            ),
+        )
 
-        # Update loan balance
         new_total_paid = float(loan["total_paid"]) + paid_amt
-        new_outstanding = max(0.0, float(loan["total_repayable"]) - new_total_paid)
+        new_outstanding = max(0.0, round(float(loan["total_repayable"]) - new_total_paid, 2))
         loan_status = "closed" if new_outstanding <= 0.0 else "active"
 
-        # Find next due date
-        cursor.execute("""
+        cur = conn.cursor()
+        cur.execute(
+            """
             SELECT due_date FROM repayment_instalments
             WHERE loan_id = ? AND status IN ('pending', 'overdue')
             ORDER BY instalment_number ASC LIMIT 1
-        """, (loan["id"],))
-        next_due_row = cursor.fetchone()
-        next_due = next_due_row[0] if next_due_row else None
+            """,
+            (loan["id"],),
+        )
+        next_due_row = cur.fetchone()
+        next_due = next_due_row["due_date"] if isinstance(next_due_row, dict) else (next_due_row[0] if next_due_row else None)
 
-        cursor.execute("""
+        conn.execute(
+            """
             UPDATE loans SET
                 total_paid = ?,
                 outstanding_balance = ?,
                 status = ?,
                 next_due_date = ?
             WHERE id = ?
-        """, (new_total_paid, new_outstanding, loan_status, next_due, loan["id"]))
-
-        conn.commit()
-    finally:
-        conn.close()
+            """,
+            (new_total_paid, new_outstanding, loan_status, next_due, loan["id"]),
+        )
 
     record_audit(
         action="REPAYMENT_CONFIRMED",
@@ -341,42 +430,42 @@ def confirm_repayment_payment(
         details={
             "loanId": loan["id"],
             "paidAmount": paid_amt,
-            "externalTxnRef": external_txn_ref,
-            "remainingBalance": new_outstanding
+            "externalTxnRef": external_txn_ref.strip(),
+            "confirmationSource": "LENDER_ATTESTED_EXTERNAL",
+            "remainingBalance": new_outstanding,
         },
         user_id=lender_user_id,
-        role="lender"
+        role="lender",
     )
 
-    # Notify worker
     worker = execute_one("SELECT user_id FROM worker_profiles WHERE id = ?", (loan["worker_id"],))
     if worker:
         create_notification(
             user_id=worker["user_id"],
-            title="Repayment Confirmed",
-            message=f"Lender confirmed payment of ₹{paid_amt:,.2f} for Instalment #{inst['instalment_number']}. Remaining balance: ₹{new_outstanding:,.2f}.",
+            title="Lender Confirmed External Payment",
+            message=f"Lender recorded external payment of ₹{paid_amt:,.2f} for Instalment #{inst['instalment_number']}. Remaining: ₹{new_outstanding:,.2f}.",
             notif_type="success",
-            link="/worker/repayments"
+            link="/worker/repayments",
         )
 
     return {
         "instalment_id": instalment_id,
         "loan_id": loan["id"],
         "status": new_status,
+        "confirmation_source": "lender_attested_external",
         "paid_amount": paid_amt,
         "remaining_loan_balance": new_outstanding,
-        "loan_status": loan_status
+        "loan_status": loan_status,
     }
 
 
-def trigger_missed_repayment_workflow(instalment_id: str, reason: str = "Income shortfall reported by worker") -> Dict[str, Any]:
-    """
-    Missed repayment workflow:
-    1. Mark instalment overdue.
-    2. Notify worker and lender.
-    3. Generate a PROPOSED revised repayment schedule (tenure extension + restructured instalments).
-    4. Proposed schedule is marked 'proposed'; it CANNOT replace active schedule without lender approval.
-    """
+def trigger_missed_repayment_workflow(
+    instalment_id: str,
+    reason: str = "Income shortfall reported",
+    actor_user_id: Optional[str] = None,
+    actor_role: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Marks instalment overdue and creates a PROPOSED revision awaiting lender approval."""
     inst = execute_one("SELECT * FROM repayment_instalments WHERE id = ?", (instalment_id,))
     if not inst:
         raise ValueError("Instalment not found")
@@ -385,50 +474,65 @@ def trigger_missed_repayment_workflow(instalment_id: str, reason: str = "Income 
     if not loan:
         raise ValueError("Loan not found")
 
+    if actor_user_id and actor_role == "lender":
+        _require_authorized_lender(actor_user_id, loan["lender_id"])
+    elif actor_user_id and actor_role == "worker":
+        wp = execute_one("SELECT id FROM worker_profiles WHERE user_id = ?", (actor_user_id,))
+        if not wp or wp["id"] != loan["worker_id"]:
+            raise PermissionError("You are not authorized for this loan")
+
     now = datetime.now(timezone.utc).isoformat()
-    rev_id = f"rev_{int(datetime.now().timestamp() * 1000)}"
+    rev_id = f"rev_{int(datetime.now().timestamp() * 1000)}_{uuid.uuid4().hex[:6]}"
 
-    # 1. Mark overdue
-    execute_update("UPDATE repayment_instalments SET status = 'overdue' WHERE id = ?", (instalment_id,))
-
-    # Calculate proposed revision:
-    # Remaining outstanding / (remaining instalments + 2 extension weeks)
     remaining_unpaid = float(loan["outstanding_balance"])
     proposed_ext_weeks = 3
-    new_instalment_amt = round(remaining_unpaid / (loan["total_instalments"] - inst["instalment_number"] + proposed_ext_weeks + 1), 2)
+    remaining_slots = max(1, (loan["total_instalments"] - inst["instalment_number"] + proposed_ext_weeks + 1))
+    new_instalment_amt = round(remaining_unpaid / remaining_slots, 2)
     new_total_insts = loan["total_instalments"] + proposed_ext_weeks
 
-    execute_update("""
-        INSERT INTO schedule_revision_proposals (
-            id, loan_id, trigger_instalment_id, overdue_amount,
-            reason, proposed_extension_weeks, new_instalment_amount,
-            new_total_instalments, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_lender_approval', ?)
-    """, (
-        rev_id, loan["id"], instalment_id, inst["amount"],
-        reason, proposed_ext_weeks, new_instalment_amt, new_total_insts, now
-    ))
+    with transaction() as conn:
+        conn.execute("UPDATE repayment_instalments SET status = 'overdue' WHERE id = ?", (instalment_id,))
+        conn.execute(
+            """
+            INSERT INTO schedule_revision_proposals (
+                id, loan_id, trigger_instalment_id, overdue_amount,
+                reason, proposed_extension_weeks, new_instalment_amount,
+                new_total_instalments, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_lender_approval', ?)
+            """,
+            (
+                rev_id, loan["id"], instalment_id, inst["amount"],
+                reason, proposed_ext_weeks, new_instalment_amt, new_total_insts, now,
+            ),
+        )
 
-    # Notify worker
+    record_audit(
+        action="SCHEDULE_REVISION_PROPOSED",
+        entity_type="schedule_revision_proposals",
+        entity_id=rev_id,
+        details={"loanId": loan["id"], "instalmentId": instalment_id, "extensionWeeks": proposed_ext_weeks},
+        user_id=actor_user_id,
+        role=actor_role,
+    )
+
     worker = execute_one("SELECT user_id FROM worker_profiles WHERE id = ?", (loan["worker_id"],))
     if worker:
         create_notification(
             user_id=worker["user_id"],
             title="Overdue Instalment Alert",
-            message=f"Instalment #{inst['instalment_number']} of ₹{inst['amount']:,.2f} is overdue. A proposed schedule revision has been submitted to your lender for review.",
+            message=f"Instalment #{inst['instalment_number']} of ₹{inst['amount']:,.2f} is overdue. Proposed revision awaiting lender approval.",
             notif_type="urgent",
-            link="/worker/repayments"
+            link="/worker/repayments",
         )
 
-    # Notify lender
     lender = execute_one("SELECT user_id FROM lender_profiles WHERE id = ?", (loan["lender_id"],))
     if lender:
         create_notification(
             user_id=lender["user_id"],
             title="Missed Payment - Schedule Revision Requested",
-            message=f"Loan {loan['id']} has an overdue payment of ₹{inst['amount']:,.2f}. Review proposed schedule revision.",
+            message=f"Loan {loan['id']} has an overdue payment of ₹{inst['amount']:,.2f}. Review proposed revision.",
             notif_type="urgent",
-            link=f"/lender/loans/{loan['id']}/revision"
+            link="/lender/repayments",
         )
 
     return {
@@ -438,148 +542,163 @@ def trigger_missed_repayment_workflow(instalment_id: str, reason: str = "Income 
         "overdue_amount": inst["amount"],
         "proposed_extension_weeks": proposed_ext_weeks,
         "proposed_new_instalment": new_instalment_amt,
-        "status": "pending_lender_approval"
+        "status": "pending_lender_approval",
     }
 
 
 def decide_schedule_revision(
     revision_id: str,
-    decision: str,  # "approved" or "rejected"
+    decision: str,
     lender_user_id: str,
-    notes: Optional[str] = None
+    notes: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    Lender reviews and approves/rejects the proposed schedule revision.
-    ONLY upon explicit lender approval is the active schedule superseded and the revised schedule activated!
-    """
+    """Assigned lender explicitly approves or rejects proposed schedule revision."""
     rev = execute_one("SELECT * FROM schedule_revision_proposals WHERE id = ?", (revision_id,))
     if not rev:
         raise ValueError(f"Revision proposal {revision_id} not found")
+    if rev["status"] != "pending_lender_approval":
+        raise ValueError(f"Revision proposal {revision_id} is already '{rev['status']}'")
 
     loan = execute_one("SELECT * FROM loans WHERE id = ?", (rev["loan_id"],))
     if not loan:
         raise ValueError(f"Loan {rev['loan_id']} not found")
 
-    now = datetime.now(timezone.utc).isoformat()
-    conn = get_db_connection()
-    cursor = conn.cursor()
+    _require_authorized_lender(lender_user_id, loan["lender_id"])
 
-    try:
-        if decision == "rejected":
-            cursor.execute("""
+    now = datetime.now(timezone.utc).isoformat()
+
+    if decision == "rejected":
+        with transaction() as conn:
+            conn.execute(
+                """
                 UPDATE schedule_revision_proposals SET
                     status = 'rejected',
                     lender_decision_notes = ?,
                     resolved_at = ?
                 WHERE id = ?
-            """, (notes or "Lender declined extension", now, revision_id))
-            conn.commit()
+                """,
+                (notes or "Lender declined extension", now, revision_id),
+            )
 
-            worker = execute_one("SELECT user_id FROM worker_profiles WHERE id = ?", (loan["worker_id"],))
-            if worker:
-                create_notification(
-                    user_id=worker["user_id"],
-                    title="Schedule Revision Declined",
-                    message=f"Lender did not approve the proposed schedule revision for Loan {loan['id']}. Please contact credit support.",
-                    notif_type="warning"
-                )
+        record_audit(
+            action="REVISION_REJECTED",
+            entity_type="schedule_revision_proposals",
+            entity_id=revision_id,
+            details={"loanId": loan["id"]},
+            user_id=lender_user_id,
+            role="lender",
+        )
 
-            return {"revision_id": revision_id, "status": "rejected", "resolved_at": now}
+        worker = execute_one("SELECT user_id FROM worker_profiles WHERE id = ?", (loan["worker_id"],))
+        if worker:
+            create_notification(
+                user_id=worker["user_id"],
+                title="Schedule Revision Declined",
+                message=f"Lender declined the proposed schedule revision for Loan {loan['id']}.",
+                notif_type="warning",
+                link="/worker/repayments",
+            )
 
-        elif decision == "approved":
-            # 1. Supersede existing active schedule (preserve in audit history!)
-            cursor.execute("""
-                UPDATE repayment_schedules SET
-                    status = 'superseded'
-                WHERE loan_id = ? AND status = 'active'
-            """, (loan["id"],))
+        return {"revision_id": revision_id, "status": "rejected", "resolved_at": now}
 
-            # 2. Create new active schedule version 2
-            new_sched_id = f"sched_{loan['id']}_v2_revised"
-            cursor.execute("""
+    elif decision == "approved":
+        new_sched_id = f"sched_{loan['id']}_v{int(datetime.now().timestamp())}"
+        new_num_insts = int(rev["new_total_instalments"])
+        new_inst_amount = float(rev["new_instalment_amount"])
+        start_date = datetime.now()
+        interval_days = 7 if loan["repayment_frequency"] == "weekly" else 30
+        first_new_due = (start_date + timedelta(days=interval_days)).strftime("%Y-%m-%d")
+
+        # Determine next version number
+        max_ver_row = execute_one("SELECT MAX(version) AS max_v FROM repayment_schedules WHERE loan_id = ?", (loan["id"],))
+        next_version = int((max_ver_row or {}).get("max_v") or 1) + 1
+
+        with transaction() as conn:
+            conn.execute(
+                "UPDATE repayment_schedules SET status = 'superseded' WHERE loan_id = ? AND status = 'active'",
+                (loan["id"],),
+            )
+            conn.execute(
+                """
                 INSERT INTO repayment_schedules (
                     id, loan_id, version, status, created_by_role,
                     reason, proposed_at, decided_at, decided_by_user_id, created_at
-                ) VALUES (?, ?, 2, 'active', 'lender_approved_revision', ?, ?, ?, ?, ?)
-            """, (
-                new_sched_id, loan["id"], rev.get("reason", "Schedule revision"), rev["created_at"], now, lender_user_id, now
-            ))
-
-            # 3. Mark revision proposal approved
-            cursor.execute("""
+                ) VALUES (?, ?, ?, 'active', 'lender_approved_revision', ?, ?, ?, ?, ?)
+                """,
+                (new_sched_id, loan["id"], next_version, rev.get("reason", "Schedule revision"), rev["created_at"], now, lender_user_id, now),
+            )
+            conn.execute(
+                """
                 UPDATE schedule_revision_proposals SET
                     status = 'approved',
                     lender_decision_notes = ?,
                     resolved_at = ?
                 WHERE id = ?
-            """, (notes or "Approved tenure extension", now, revision_id))
+                """,
+                (notes or "Approved tenure extension", now, revision_id),
+            )
 
-            # 4. Generate new instalments for remaining balance
-            remaining_bal = float(loan["outstanding_balance"])
-            new_num_insts = int(rev["new_total_instalments"])
-            new_inst_amount = float(rev["new_instalment_amount"])
-
-            start_date = datetime.now()
-            interval_days = 7 if loan["repayment_frequency"] == "weekly" else 30
             for i in range(1, new_num_insts + 1):
                 new_inst_id = f"inst_{new_sched_id}_{i}"
                 due = (start_date + timedelta(days=i * interval_days)).strftime("%Y-%m-%d")
-                cursor.execute("""
+                conn.execute(
+                    """
                     INSERT INTO repayment_instalments (
                         id, schedule_id, loan_id, instalment_number,
                         due_date, amount, principal_component, interest_component,
                         status, paid_amount, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0.0, ?)
-                """, (
-                    new_inst_id, new_sched_id, loan["id"], i, due,
-                    new_inst_amount, new_inst_amount * 0.9, new_inst_amount * 0.1, now
-                ))
+                    """,
+                    (
+                        new_inst_id, new_sched_id, loan["id"], i, due,
+                        new_inst_amount, round(new_inst_amount * 0.9, 2), round(new_inst_amount * 0.1, 2), now,
+                    ),
+                )
 
-            # Update loan next due date
-            first_new_due = (start_date + timedelta(days=interval_days)).strftime("%Y-%m-%d")
-            cursor.execute("""
+            conn.execute(
+                """
                 UPDATE loans SET
                     total_instalments = ?,
                     instalment_amount = ?,
                     next_due_date = ?
                 WHERE id = ?
-            """, (new_num_insts, new_inst_amount, first_new_due, loan["id"]))
-
-            conn.commit()
-
-            record_audit(
-                action="REVISION_APPROVED",
-                entity_type="loans",
-                entity_id=loan["id"],
-                details={
-                    "revisionId": revision_id,
-                    "newScheduleId": new_sched_id,
-                    "newInstalments": new_num_insts,
-                    "newInstalmentAmount": new_inst_amount
-                },
-                user_id=lender_user_id,
-                role="lender"
+                """,
+                (new_num_insts, new_inst_amount, first_new_due, loan["id"]),
             )
 
-            # Notify worker
-            worker = execute_one("SELECT user_id FROM worker_profiles WHERE id = ?", (loan["worker_id"],))
-            if worker:
-                create_notification(
-                    user_id=worker["user_id"],
-                    title="Revised Schedule Activated!",
-                    message=f"Lender approved your revised repayment schedule! New instalment: ₹{new_inst_amount:,.2f}/week. Next due: {first_new_due}.",
-                    notif_type="success",
-                    link="/worker/repayments"
-                )
+        record_audit(
+            action="REVISION_APPROVED",
+            entity_type="loans",
+            entity_id=loan["id"],
+            details={
+                "revisionId": revision_id,
+                "newScheduleId": new_sched_id,
+                "version": next_version,
+                "newInstalments": new_num_insts,
+                "newInstalmentAmount": new_inst_amount,
+            },
+            user_id=lender_user_id,
+            role="lender",
+        )
 
-            return {
-                "revision_id": revision_id,
-                "status": "approved",
-                "new_schedule_id": new_sched_id,
-                "new_instalment_amount": new_inst_amount,
-                "new_total_instalments": new_num_insts,
-                "next_due_date": first_new_due
-            }
+        worker = execute_one("SELECT user_id FROM worker_profiles WHERE id = ?", (loan["worker_id"],))
+        if worker:
+            create_notification(
+                user_id=worker["user_id"],
+                title="Revised Schedule Activated",
+                message=f"Lender approved revised schedule! New instalment: ₹{new_inst_amount:,.2f}. Next due: {first_new_due}.",
+                notif_type="success",
+                link="/worker/repayments",
+            )
 
-    finally:
-        conn.close()
+        return {
+            "revision_id": revision_id,
+            "status": "approved",
+            "new_schedule_id": new_sched_id,
+            "version": next_version,
+            "new_instalment_amount": new_inst_amount,
+            "new_total_instalments": new_num_insts,
+            "next_due_date": first_new_due,
+        }
+    else:
+        raise ValueError(f"Unknown decision '{decision}'. Expected 'approved' or 'rejected'.")

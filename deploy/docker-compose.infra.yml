@@ -1,0 +1,69 @@
+services:
+  yugabyte:
+    image: yugabytedb/yugabyte:2025.2.0.0-b131
+    container_name: gigwala-yugabyte
+    command: ["bin/yugabyted", "start", "--background=false"]
+    ports:
+      - "${YB_PORT:-5433}:5433"
+      - "7000:7000"
+      - "9000:9000"
+      - "15433:15433"
+    volumes:
+      - yb_data:/root/var
+    healthcheck:
+      test: ["CMD-SHELL", "bin/ysqlsh -h 127.0.0.1 -p 5433 -U yugabyte -c 'SELECT 1' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  keydb:
+    image: eqalpha/keydb:latest
+    container_name: gigwala-keydb
+    command:
+      - "keydb-server"
+      - "--requirepass"
+      - "${KEYDB_PASSWORD:-CHANGE_ME_KEYDB_PASSWORD}"
+      - "--appendonly"
+      - "yes"
+    ports:
+      - "${KEYDB_PORT:-6479}:6379"
+    volumes:
+      - keydb_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "keydb-cli -a ${KEYDB_PASSWORD:-CHANGE_ME_KEYDB_PASSWORD} ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: gigwala-backend
+    env_file:
+      - ../.env
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      PORT: 8000
+      DB_BACKEND: yugabyte
+      YB_HOST: yugabyte
+      YB_PORT: 5433
+      KEYDB_MODE: keydb
+      KEYDB_HOST: keydb
+      KEYDB_PORT: 6379
+    ports:
+      - "8000:8000"
+    depends_on:
+      yugabyte:
+        condition: service_healthy
+      keydb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  yb_data:
+  keydb_data:
